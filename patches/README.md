@@ -45,6 +45,22 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
+## Two conv paths coexist here, on purpose
+
+There are two independent epilogue/conv improvements in this tree and they touch different code, so
+neither replaces the other:
+
+| | touches | on by default | measured |
+|---|---|---|---|
+| `patches/0002-ggml-conv-direct-1d-vectorised-epilogue.patch` (branch agent/nzq20e/dec-epi, b6e2890) | ggml's own conv_direct_1d | yes | 1585 -> 1463 ms, 62% -> 67.2% of peak, 1.084x |
+| `patches/ops_conv_bf16.cpp` (this branch, 24733c4) | a separate bf16-packing kernel behind GSV_BF16_CONV=1 | no | 1373 -> 1282 ms, 1.066x |
+
+The measured gain of the epilogue work is capped structurally, and the per-stage table from the dec-epi
+branch says why: the epilogue only dominates on the IC<=32 tail shapes, and those are 16% of the MAC
+(stage3 8.5 + stage4 4.25 of 80.75 GMAC). Stage0/1 hold 60%+ of the MAC and there the epilogue is
+3-5%. Stage4/K=3 does move 42% -> 75% and stage3/K=3 55% -> 79%, so the change is right, it just
+cannot reach a 10% end-to-end move.
+
 ### int8 (VNNI) works, and does not pay
 
 A full int8 kernel was written and debugged until it was numerically correct: u8 activations with a
