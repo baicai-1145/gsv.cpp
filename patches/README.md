@@ -45,6 +45,33 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
+### int8 (VNNI) works, and does not pay
+
+A full int8 kernel was written and debugged until it was numerically correct: u8 activations with a
+per-8t-tile scale, s8 weights with a per-oc scale, `vpdpbusd` with oc in the lanes and one broadcast
+feeding two instructions, zero point folded out of the int32 accumulator. It reproduces `cos=0.990`
+end to end. Same binary, same flags, one env var apart:
+
+```
+                cycles      wall        cos
+th=2 int8      10.33 G    1381.4 ms   0.990023
+th=2 bf16      10.23 G    1381.3 ms   0.999789
+th=1 int8       6.42 G    1652.6 ms   0.990023
+th=1 bf16       5.94 G    1559.1 ms   0.999792
+```
+
+int8 halves the MAC instructions (1.27 G against 2.53 G) and still takes more cycles, so it is
+nowhere near its own issue roofline. Three things eat the 3.0x instruction advantage: an extra pass
+over the activations to compute the per-tile scale, a heavier pack (two-level `unpack_epi8/epi16`
+against one `unpack_epi16`), and a heavier epilogue (`cvtepi32*2, sub, mul, mul, add` per oc row
+against a single `add`). Quantisation quality also costs more than a per-layer estimate predicts:
+an isolated test said 0.996 for the chain, the real thing gives 0.990.
+
+Two bugs were found on the way, both worth remembering: the epilogue had a generator f-string
+`c{j}_0` evaluated at generation time, so every t row stored the same accumulator; and the zero-point
+correction was `(acc - 128*xs*sum_q) * (xs*ws)` instead of `(acc - 128*sum_q) * (xs*ws)`, which is
+300x off and showed up as an all-zero waveform rather than as noise.
+
 ### The host has ONE physical core - every roofline number here was wrong once
 
 `/proc/cpuinfo` reports `cpu cores: 1`, `siblings: 2`, both processors on `core id 0`: two SMT
