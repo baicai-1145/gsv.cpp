@@ -45,6 +45,26 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
+### The host has ONE physical core - every roofline number here was wrong once
+
+`/proc/cpuinfo` reports `cpu cores: 1`, `siblings: 2`, both processors on `core id 0`: two SMT
+threads on a single core. Measured:
+
+```
+threads=1  5.36 G cycles  IPC 2.39  1366 ms
+threads=2  9.57 G cycles  IPC 1.35  1280 ms     <- 2x the threads buys 6.7%
+```
+
+So the second thread costs 4.2 G cycles and returns 86 ms: it steals issue slots from its sibling.
+Earlier notes in this file assumed 2 cores, 262 GMAC/s peak and a 4.4x gap to the roofline measured
+at 22% of peak. The corrected numbers are one core, 131.3 GMAC/s, and **81 GMAC in 1.28 s = 63
+GMAC/s = 48% of peak, i.e. 2.1x of headroom**. Single-threaded IPC is 2.39, which is healthy for
+this loop - the low IPC seen in the 2-thread profiles was sibling contention, not bad codegen.
+
+This matters for how the negative results are read: the changes that tried to buy ILP (lane layout,
+unrolling, pointer walks) were chased against a latency story that a contended SMT core made
+unmeasurable. Any further kernel work should be measured with `--threads 1` first.
+
 ### Is the im2col DRAM traffic the cost? No.
 
 `im2col` is 15.8% of the dec stage and writes `KPP x OLp` dwords per layer (371 MB for the largest
