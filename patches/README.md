@@ -39,9 +39,10 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 |---|---|---|---|---|
 | f32 | 18.14 G | 30.80 G | 2588 ms | 0.999917 |
 | bf16, first working version | 10.97 G | 14.58 G | 1539 ms | 0.999792 |
-| **bf16, current** | **10.10 G** | 14.13 G | **1373 ms** | 0.999791 |
+| bf16, 32-oc + prefetch | 10.10 G | 14.13 G | 1373 ms | 0.999791 |
+| **bf16, + vector epilogue** | **9.50 G** | 12.89 G | **1282 ms** | 0.999791 |
 
-1.88x wall / 1.80x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
+1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
 ### Where the time goes (`GSV_DEC_T=1`)
@@ -67,6 +68,7 @@ The pack is 1.0% — phase 1a repacks the weights on every call, which is not wo
 | unroll the kp2 loop x2 | 1524 ms, slower — the loop control was not the limiter, the samples on `add` were stalls |
 | lanes = t instead of oc (contiguous 512-bit activation loads, vector epilogue) | 10.85 G / 1515 ms — 19% fewer *instructions* but IPC fell 1.24 → 1.00, a wash |
 | fuse the im2col into the t-tile loop so the tile stays in L1 | 1608 ms, 16% worse — per-tile packing turns the activation reads into strided gathers and the hardware prefetcher stops working; the whole-row pack streams better |
+| **vectorise the epilogue**: 8x8 register transpose + one 256-bit masked store per oc row | **kept** — 10.10 → 9.50 G cycles, 14.21 → 12.89 G instructions. The scalar version ran 128 iterations of load/compare/add/store per tile; perf had put add 13% + cmp 6.6% + mov 3.5% + test 3.4% on integer work. It bought 6.6% rather than the 20% those percentages suggested, so a good part of that integer traffic belongs to the dot loop's own control flow, not the epilogue |
 
 The kernel is memory-shaped, not instruction-shaped: every reordering that reduced instruction count
 paid for it with stalls, and the one thing that helped (`vpbroadcastd` amortized over 2x the oc) was

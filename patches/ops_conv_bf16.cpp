@@ -21,7 +21,7 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 
 #pragma GCC push_options
-#pragma GCC target("avx512f,avx512vl,avx512bf16,f16c,fma")
+#pragma GCC target("avx512f,avx512vl,avx512dq,avx512bf16,f16c,fma")
 #include <immintrin.h>
 #include <x86intrin.h>
 #include <cstdio>
@@ -231,6 +231,69 @@ bool gsv_conv_direct_1d_bf16(const gsv_conv_bf16_args & args) {
             }
         };
 
+        // 8x8 float transpose of eight 256-bit rows (standard unpack/shuffle/permute2f128 ladder).
+#define GSV_TR8(a0,a1,a2,a3,a4,a5,a6,a7, b0,b1,b2,b3,b4,b5,b6,b7) do {                      \
+            const __m256 t0 = _mm256_unpacklo_ps(a0,a1), t1 = _mm256_unpackhi_ps(a0,a1);    \
+            const __m256 t2 = _mm256_unpacklo_ps(a2,a3), t3 = _mm256_unpackhi_ps(a2,a3);    \
+            const __m256 t4 = _mm256_unpacklo_ps(a4,a5), t5 = _mm256_unpackhi_ps(a4,a5);    \
+            const __m256 t6 = _mm256_unpacklo_ps(a6,a7), t7 = _mm256_unpackhi_ps(a6,a7);    \
+            const __m256 u0 = _mm256_shuffle_ps(t0,t2,0x44), u1 = _mm256_shuffle_ps(t0,t2,0xee); \
+            const __m256 u2 = _mm256_shuffle_ps(t1,t3,0x44), u3 = _mm256_shuffle_ps(t1,t3,0xee); \
+            const __m256 u4 = _mm256_shuffle_ps(t4,t6,0x44), u5 = _mm256_shuffle_ps(t4,t6,0xee); \
+            const __m256 u6 = _mm256_shuffle_ps(t5,t7,0x44), u7 = _mm256_shuffle_ps(t5,t7,0xee); \
+            b0 = _mm256_permute2f128_ps(u0,u4,0x20); b1 = _mm256_permute2f128_ps(u1,u5,0x20); \
+            b2 = _mm256_permute2f128_ps(u2,u6,0x20); b3 = _mm256_permute2f128_ps(u3,u7,0x20); \
+            b4 = _mm256_permute2f128_ps(u0,u4,0x31); b5 = _mm256_permute2f128_ps(u1,u5,0x31); \
+            b6 = _mm256_permute2f128_ps(u2,u6,0x31); b7 = _mm256_permute2f128_ps(u3,u7,0x31); \
+        } while (0)
+
+        // One 256-bit row = 8 t values for a single oc: bias + residual + activation + one masked store.
+        auto store_row8 = [&](const __m256 * rv, int64_t ocb, int64_t tstart, int64_t tn) {
+            const __mmask8 msk = (__mmask8) (tn >= 8 ? 0xFFu : ((1u << tn) - 1u));
+            for (int64_t j = 0; j < 8; ++j) {
+                const int64_t oc = ocb + j;
+                if (oc >= OC) break;
+                __m256 v = _mm256_add_ps(rv[j], _mm256_set1_ps(bp[oc]));
+                if (has_res) {
+                    v = _mm256_add_ps(v, _mm256_maskz_loadu_ps(msk, r_data + oc * OL + tstart));
+                }
+                if (has_act) {
+                    if (slope < 0.f) {                       // tanh layer (conv_post, OC == 1)
+                        alignas(32) float tmp[8];
+                        _mm256_store_ps(tmp, v);
+                        for (int i = 0; i < 8; ++i) tmp[i] = tanhf(tmp[i]);
+                        v = _mm256_load_ps(tmp);
+                    } else {
+                        const __m256 pos = _mm256_max_ps(v, _mm256_setzero_ps());
+                        const __m256 neg = _mm256_min_ps(v, _mm256_setzero_ps());
+                        v = _mm256_fmadd_ps(_mm256_set1_ps(slope), neg, pos);
+                    }
+                }
+                _mm256_mask_storeu_ps(o_data + oc * OL + tstart, msk, v);
+            }
+        };
+
+        // Eight t accumulators (16 oc lanes each) -> 16 contiguous oc rows.
+        auto emit_tile = [&](__m512 a0, __m512 a1, __m512 a2, __m512 a3,
+                             __m512 a4, __m512 a5, __m512 a6, __m512 a7,
+                             int64_t ocb, int64_t tstart, int64_t tn) {
+            __m256 alo[8], ahi[8], rlo[8], rhi[8];
+            alo[0] = _mm512_castps512_ps256(a0); ahi[0] = _mm512_extractf32x8_ps(a0, 1);
+            alo[1] = _mm512_castps512_ps256(a1); ahi[1] = _mm512_extractf32x8_ps(a1, 1);
+            alo[2] = _mm512_castps512_ps256(a2); ahi[2] = _mm512_extractf32x8_ps(a2, 1);
+            alo[3] = _mm512_castps512_ps256(a3); ahi[3] = _mm512_extractf32x8_ps(a3, 1);
+            alo[4] = _mm512_castps512_ps256(a4); ahi[4] = _mm512_extractf32x8_ps(a4, 1);
+            alo[5] = _mm512_castps512_ps256(a5); ahi[5] = _mm512_extractf32x8_ps(a5, 1);
+            alo[6] = _mm512_castps512_ps256(a6); ahi[6] = _mm512_extractf32x8_ps(a6, 1);
+            alo[7] = _mm512_castps512_ps256(a7); ahi[7] = _mm512_extractf32x8_ps(a7, 1);
+            GSV_TR8(alo[0],alo[1],alo[2],alo[3],alo[4],alo[5],alo[6],alo[7],
+                    rlo[0],rlo[1],rlo[2],rlo[3],rlo[4],rlo[5],rlo[6],rlo[7]);
+            GSV_TR8(ahi[0],ahi[1],ahi[2],ahi[3],ahi[4],ahi[5],ahi[6],ahi[7],
+                    rhi[0],rhi[1],rhi[2],rhi[3],rhi[4],rhi[5],rhi[6],rhi[7]);
+            store_row8(rlo, ocb,     tstart, tn);
+            store_row8(rhi, ocb + 8, tstart, tn);
+        };
+
         // 8 taps x 32 oc per pass.
         // The bottleneck is the size of the Xb activation tile, NT * KPP * 4 bytes: for the largest dec
         // layer KPP = 128*11/2 = 704, so 12 taps is 33.8 KB - past the 32 KB L1 - and every t block
@@ -304,27 +367,9 @@ bool gsv_conv_direct_1d_bf16(const gsv_conv_bf16_args & args) {
                     v0_7 = _mm512_dpbf16_ps(v0_7, xb, w0);
                     v1_7 = _mm512_dpbf16_ps(v1_7, xb, w1);
                 }
-                alignas(64) float t0[TBZ][16];
-                _mm512_store_ps(t0[0], v0_0);
-                _mm512_store_ps(t0[1], v0_1);
-                _mm512_store_ps(t0[2], v0_2);
-                _mm512_store_ps(t0[3], v0_3);
-                _mm512_store_ps(t0[4], v0_4);
-                _mm512_store_ps(t0[5], v0_5);
-                _mm512_store_ps(t0[6], v0_6);
-                _mm512_store_ps(t0[7], v0_7);
-                store_block(t0, oc0, tstart, tn);
+                emit_tile(v0_0, v0_1, v0_2, v0_3, v0_4, v0_5, v0_6, v0_7, oc0, tstart, tn);
                 if (has1) {
-                    alignas(64) float t1[TBZ][16];
-                _mm512_store_ps(t1[0], v1_0);
-                _mm512_store_ps(t1[1], v1_1);
-                _mm512_store_ps(t1[2], v1_2);
-                _mm512_store_ps(t1[3], v1_3);
-                _mm512_store_ps(t1[4], v1_4);
-                _mm512_store_ps(t1[5], v1_5);
-                _mm512_store_ps(t1[6], v1_6);
-                _mm512_store_ps(t1[7], v1_7);
-                    store_block(t1, oc0 + 16, tstart, tn);
+                    emit_tile(v1_0, v1_1, v1_2, v1_3, v1_4, v1_5, v1_6, v1_7, oc0 + 16, tstart, tn);
                 }
             }
         }
