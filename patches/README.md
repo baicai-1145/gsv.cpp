@@ -64,6 +64,33 @@ V_old had been simplified the same way, so it contained no `tanhf` either - no r
 slope<0. Two wrong copies agreeing. The fix has to come from the worktree patch (33f55e2), and any
 re-landing needs a tanh-specific parity row, not just a wav cos.
 
+## The verify box has to be rebuilt, and how
+
+`~/gsv/llama.cpp` is a hand-maintained dirty tree (ggml.h, ggml-cpu.c, ops.h, CMakeLists.txt and
+ops.cpp all modified, only part of it in git). During the dec-epi merge check I ran
+`git checkout -- ggml/src/ggml-cpu/ops.cpp` to get a clean base for `patch`, which discarded the
+uncommitted im2col_fast path that only existed on that machine. Git cannot recover it - no ref and no
+stash contains it, and `patches/ops-cpu.patch` is the only copy.
+
+Assembling it back by extracting function bodies out of the patch does not work: the patch adds
+`ggml_compute_forward_im2col_f32_1d`, `..._f16_1d`, `..._fast_1d` and helpers such as
+`ggml_im2col_1d_valid_start/_end` in one go, so each extraction round just surfaces the next missing
+symbol. The patch also does not apply to a plain master checkout (3/3 hunks rejected), which means it
+expects an earlier patch in the stack.
+
+Correct recovery, in order:
+  cd ~/gsv && git clone <pinned llama.cpp revision> llama2 && cd llama2
+  git apply --3way /path/to/gsv.cpp/patches/<earlier stack patches, in order>
+  git apply --3way /path/to/gsv.cpp/patches/ops-cpu.patch
+  cp /path/to/gsv.cpp/patches/ops_conv_bf16.cpp ggml/src/ggml-cpu/   # if the bf16 path is wanted
+  cmake -B build-avx2 -DGGML_NATIVE=OFF -DGGML_AVX512=ON && cmake --build build-avx2 -j
+Then confirm with `nm -D bin/libggml-cpu.so.0 | grep im2col_fast` before running anything - that is
+the check that would have caught this immediately instead of three failed builds.
+
+The lesson is the one this file keeps recording: never `git checkout`/reset a tree you did not create
+without dumping its diff first. A scratch build host is not disposable if the code you need was never
+committed.
+
 ### int8 (VNNI) works, and does not pay
 
 A full int8 kernel was written and debugged until it was numerically correct: u8 activations with a
