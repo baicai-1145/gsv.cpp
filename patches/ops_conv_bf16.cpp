@@ -30,12 +30,21 @@
 // GSV_DEC_T=1: phase split via rdtsc (TSC counts reference cycles, so these are wall-clock shares).
 static unsigned long long g_dec_t[3] = {0, 0, 0};
 static unsigned long long g_dec_n = 0;
+static unsigned long long g_dec_occ[6] = {0,0,0,0,0,0};   // FMA share by OC bucket
 unsigned long long g_dec_fma = 0;
 static inline void gsv_dec_acc(int slot, unsigned long long d) { g_dec_t[slot] += d; }
 struct gsv_dec_rep {
     ~gsv_dec_rep() {
         if (!getenv("GSV_DEC_T") || g_dec_n == 0) return;
         const double tot = (double) (g_dec_t[0] + g_dec_t[1] + g_dec_t[2]);
+        {
+            unsigned long long tot2 = 0;
+            for (int i = 0; i < 6; ++i) tot2 += g_dec_occ[i];
+            static const char * nm[6] = {"<=16","<=32","<=64","<=128","<=256",">256"};
+            fprintf(stderr, "[oc-hist]");
+            for (int i = 0; i < 6; ++i) fprintf(stderr, " %s:%.1f%%", nm[i], 100.0 * g_dec_occ[i] / (tot2 ? tot2 : 1));
+            fprintf(stderr, "\n");
+        }
         fprintf(stderr, "[dec-t] layers=%llu pack=%.1f%% im2col=%.1f%% kernel=%.1f%%"
                         "  fma/layer=%.2f M  kernel_eff=%.1f%%\n",
                 g_dec_n, 100.0 * g_dec_t[0] / tot, 100.0 * g_dec_t[1] / tot,
@@ -304,6 +313,10 @@ bool gsv_conv_direct_1d_bf16(const gsv_conv_bf16_args & args) {
         // Register budget: 16 accumulators + 2 weights + 1 broadcast = 19 of 32 zmm.
         extern unsigned long long g_dec_fma;
         g_dec_fma += (unsigned long long) ((OCp / 32) * KPP * (tb1 - tb0) * 16);
+        {
+            const int kb = OC <= 16 ? 0 : OC <= 32 ? 1 : OC <= 64 ? 2 : OC <= 128 ? 3 : OC <= 256 ? 4 : 5;
+            g_dec_occ[kb] += (unsigned long long) ((OCp / 32) * KPP * (tb1 - tb0) * 16);
+        }
         { const unsigned long long _gt3 = __rdtsc(); gsv_dec_acc(1, _gt3 - _gt2); }
         gsv_dec_kernel_scope _gks(__rdtsc());
         for (int64_t tb = tb0; tb < tb1; ++tb) {

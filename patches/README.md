@@ -45,6 +45,21 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
+### Channel-width histogram (`GSV_DEC_T=1`)
+
+```
+[oc-hist] <=16:0.0% <=32:10.6% <=64:22.5% <=128:42.0% <=256:21.1% >256:3.8%
+```
+
+Every OC in this model is a multiple of 32, and no layer below 17 contributes FMA, so `OCp =
+round16(OC)` is always an exact multiple of the 32-wide oc block and the kernel wastes nothing on
+padding. This closes the "pick NOB per layer" idea: there is no small-OC layer to rescue.
+
+It also explains the NOB=3 experiment (+16%): with a 48-wide step, an OC=64 layer runs two passes
+where the second one covers oc 48..95 and is entirely discarded, and an OC=32 layer computes 48 for
+32 useful columns. Weighted by the histogram that is ~15% extra work, which is exactly what was
+measured. **NOB must divide OCp; 2 is the right value for these channel counts.**
+
 ### Where the time goes (`GSV_DEC_T=1`)
 
 ```
