@@ -45,6 +45,23 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
+### Is the im2col DRAM traffic the cost? No.
+
+`im2col` is 15.8% of the dec stage and writes `KPP x OLp` dwords per layer (371 MB for the largest
+one), which made "fuse it into a t-tile so it stays in L1/L2" look like the big remaining win. It is
+not. Pinning every kp2 row to the same buffer keeps the read volume and the conversion work identical
+while removing the write stream entirely:
+
+```
+GSV_PACK_TINY=0   9.49 G cycles   1275.7 ms
+GSV_PACK_TINY=1   9.22 G cycles   1241.0 ms      -> 2.8%
+```
+
+So only ~0.28 G of that phase's ~1.5 G cycles is DRAM write traffic; the rest is reading the
+activations K times, applying `xform`, converting to bf16 and pairing them. Fusing changes where the
+bytes land, not how many conversions happen, which caps the whole idea at 3% - and the earlier fused
+attempt paid more than that in lost prefetching (+16%).
+
 ### Channel-width histogram (`GSV_DEC_T=1`)
 
 ```
