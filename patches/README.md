@@ -45,21 +45,24 @@ same command (shared VM, `load average` peaked at 31), so treat any single wall-
 1.98x wall / 1.91x cycles against f32. IPC falls from 1.70 (f32) to 1.33 (bf16): the kernel issues
 fewer, heavier instructions (32 MAC each) and becomes more load-bound, which is why the win is not 2x.
 
-## Two conv paths coexist here, on purpose
+## The dec-epi branch is broken and stays out
 
-There are two independent epilogue/conv improvements in this tree and they touch different code, so
-neither replaces the other:
+`agent/nzq20e/dec-epi` (b6e2890) vectorises ggml'''s own `conv_direct_1d` epilogue and reports
+1585 -> 1463 ms, 62% -> 67.2% of peak, with a per-stage table that explains the structural cap well:
+the epilogue only dominates on the IC<=32 tail shapes, which are 16% of the MAC (stage3 8.5 + stage4
+4.25 of 80.75 GMAC), so it cannot reach a 10% end-to-end move.
 
-| | touches | on by default | measured |
-|---|---|---|---|
-| `patches/0002-ggml-conv-direct-1d-vectorised-epilogue.patch` (branch agent/nzq20e/dec-epi, b6e2890) | ggml's own conv_direct_1d | yes | 1585 -> 1463 ms, 62% -> 67.2% of peak, 1.084x |
-| `patches/ops_conv_bf16.cpp` (this branch, 24733c4) | a separate bf16-packing kernel behind GSV_BF16_CONV=1 | no | 1373 -> 1282 ms, 1.066x |
+**It must not be merged as it stands.** b6e2890 dropped `tanhf` from the scalar fallback it keeps for
+`slope < 0` activations. `conv_post` is called with `leaky_slope = -1.0`, meaning tanh, so the
+waveform came out half-wave rectified: wav cos 0.999917 -> 0.140021 with the FFT peak at DC. The fix
+(33f55e2) only ever existed in the agent worktree, and `git log -- patches/0002` shows the file was
+never touched on the branch after b6e2890, so a merge resurrects the broken revision. That is what
+`7cadb36` reverted after a fresh clone + apply + build on a second machine reproduced cos=0.140021.
 
-The measured gain of the epilogue work is capped structurally, and the per-stage table from the dec-epi
-branch says why: the epilogue only dominates on the IC<=32 tail shapes, and those are 16% of the MAC
-(stage3 8.5 + stage4 4.25 of 80.75 GMAC). Stage0/1 hold 60%+ of the MAC and there the epilogue is
-3-5%. Stage4/K=3 does move 42% -> 75% and stage3/K=3 55% -> 79%, so the change is right, it just
-cannot reach a 10% end-to-end move.
+The reason this survived a local check is worth keeping: the bench compared V_new against V_old, and
+V_old had been simplified the same way, so it contained no `tanhf` either - no row could exercise
+slope<0. Two wrong copies agreeing. The fix has to come from the worktree patch (33f55e2), and any
+re-landing needs a tanh-specific parity row, not just a wav cos.
 
 ### int8 (VNNI) works, and does not pay
 
