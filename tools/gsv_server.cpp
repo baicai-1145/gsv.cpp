@@ -8,7 +8,7 @@
 // 端点:
 //   POST /tts, GET /tts        合成（切句 + 拼接）
 //   POST /batch                多条 -> job；GET /jobs/{id}[/result/{i}]；DELETE /jobs/{id}
-//   POST /reference            上传参考音频（raw body, ?name=）
+//   POST /reference            上传参考音频（raw body 或 multipart wav + sv，?name=）
 //   GET  /models               列出 voices / 当前 voice / reloading
 //   GET  /set_gpt_weights /set_sovits_weights?weights_path=<voice>
 //   GET  /control?command=exit|restart
@@ -400,7 +400,7 @@ TtsOutcome run_tts(State & st, const SidecarCfg & side, ReqLog & rlog, const jso
         normalize(wav);
         o.wav = wav_bytes(wav);
         st.last_total_ms = total_ms;
-        o.meta = json{{"audio_s", (double) wav.size() / kSampleRate},
+        o.meta = json{{"audio_s", (double) wav.size() / out_sample_rate()},
                       {"segments", tm.segments},
                       {"phones", tm.phones},
                       {"ms", total_ms},
@@ -411,7 +411,7 @@ TtsOutcome run_tts(State & st, const SidecarCfg & side, ReqLog & rlog, const jso
                     "g2p %.0f prep %.0f bert %.0f ar %.0f cond %.0f dit %.0f voc %.0f synth %.0f | "
                     "cache %d/%d | reuse ref=%d text=%d fea=%d/%d | total %.0f ms\n",
                     rid.c_str(), st.voice.c_str(), st.version.c_str(), tm.segments, tm.phones,
-                    (double) wav.size() / kSampleRate, eff.cfg, eff.steps,
+                    (double) wav.size() / out_sample_rate(), eff.cfg, eff.steps,
                     tm.g2p_ms, tm.prep_ms, tm.bert_ms, tm.ar_ms,
                     tm.cond_ms, tm.dit_ms, tm.voc_ms, tm.synth_ms, tm.cache_hits,
                     tm.cache_hits + tm.cache_misses, tm.ref_hits, tm.text_hits, tm.fea_hits,
@@ -610,6 +610,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         std::printf("[gsv_server] engine ready (%s, %.0f ms)\n", st.voice.c_str(), ms);
+        if (auto e0 = snapshot(st)) svc::out_sample_rate() = (int) e0->sample_rate();
     }
     // 跨请求聚合：
     //  - SynthScheduler：请求级（/tts 与 /batch 的每个文本），同参考/参数自动攒组；
@@ -739,7 +740,7 @@ int main(int argc, char ** argv) {
                         }
                         normalize(wavs[i]);
                         job->items[i].wav = wav_bytes(wavs[i]);
-                        job->items[i].audio_s = (double) wavs[i].size() / kSampleRate;
+                        job->items[i].audio_s = (double) wavs[i].size() / out_sample_rate();
                         job->items[i].ms = (now_s() - t0) * 1000;
                     }
                     if (job->state == 1) job->state = 2;
@@ -774,7 +775,7 @@ int main(int argc, char ** argv) {
                 } else {
                     normalize(wav);
                     job->items[i].wav = wav_bytes(wav);
-                    job->items[i].audio_s = (double) wav.size() / kSampleRate;
+                    job->items[i].audio_s = (double) wav.size() / out_sample_rate();
                     job->items[i].ms = (now_s() - t0) * 1000;
                 }
                 std::printf("[%s] %zu/%zu %s %.2fs (%.0f ms)%s\n", job->id.c_str(), i + 1,
@@ -1036,7 +1037,9 @@ int main(int argc, char ** argv) {
     });
 
     svr.Post("/reference", [&](const httplib::Request & req, httplib::Response & res) {
-        if (req.body.empty()) return jerr(res, 400, "bad_request", "empty body (send raw wav bytes)");
+        const std::string * wav, * speaker;
+        if (!reference_upload(req, wav, speaker))
+            return jerr(res, 400, "bad_request", "send raw WAV or multipart wav with optional sv (20480 finite floats)");
         std::string name = req.has_param("name") ? req.get_param_value("name") : "ref.wav";
         for (char & c : name) if (c == '/' || c == '\\' || c == ':') c = '_';
         try {
@@ -1051,11 +1054,18 @@ int main(int argc, char ** argv) {
                     if (!ce && now - t > std::chrono::hours(24)) fs::remove(e.path(), ce);
                 }
             }
-            fs::path path = dir / (std::to_string((long long) (now_s() * 1000)) + "_" + name);
-            std::ofstream f(path, std::ios::binary);
-            f.write(req.body.data(), (std::streamsize) req.body.size());
-            f.close();
-            res.set_content(json{{"path", path.string()}, {"bytes", req.body.size()}}.dump(),
+            static std::atomic<uint64_t> upload_id{0};
+            fs::path path = dir / (std::to_string((long long) (now_s() * 1000)) + "_" +
+                                   std::to_string(upload_id.fetch_add(1)) + "_" + name);
+            auto save = [](const fs::path & dest, const std::string & data) {
+                std::ofstream f(dest, std::ios::binary);
+                f.exceptions(std::ios::failbit | std::ios::badbit);
+                f.write(data.data(), (std::streamsize) data.size());
+                f.close();
+            };
+            save(path, *wav);
+            if (speaker) save(path.string() + ".sv.f32", *speaker);
+            res.set_content(json{{"path", path.string()}, {"bytes", wav->size()}}.dump(),
                             "application/json");
         } catch (const std::exception & e) {
             jerr(res, 500, "internal", std::string("save failed: ") + e.what());

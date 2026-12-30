@@ -37,6 +37,7 @@
 
 #include "gsv_engine.h"
 #include "gsv_path.h"
+#include "pcm_wav.h"
 
 namespace svc {
 
@@ -149,8 +150,29 @@ inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// 参考音频的**内容**键: 整文件 XXH3-64 + 字节数。
-// prep_reference (HuBERT -> ssl_proj/RVQ -> ref_enc -> mel) 只取决于音频内容, 与路径无关;
+// Raw WAV uploads remain supported. A multipart client may also supply
+// the 20480 little-endian floats from tools/prepare_v2_speaker.py.
+inline bool reference_upload(const httplib::Request & req, const std::string *& wav,
+                             const std::string *& speaker) {
+    wav = &req.body;
+    speaker = nullptr;
+    if (!req.is_multipart_form_data()) return !wav->empty();
+    if (req.files.count("wav") != 1 || req.files.count("sv") > 1) return false;
+    wav = &req.files.find("wav")->second.content;
+    if (wav->empty()) return false;
+    auto it = req.files.find("sv");
+    if (it == req.files.end()) return true;
+    speaker = &it->second.content;
+    if (speaker->size() != 20480*sizeof(float)) return false;
+    for (size_t offset = 0; offset < speaker->size(); offset += sizeof(float)) {
+        float v;
+        std::memcpy(&v, speaker->data() + offset, sizeof(v));
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+// 参考音频和声纹文件分别按内容计算键，包含整文件 XXH3-64 和字节数。
 // GAG 每次渲染都重新上传到新的临时路径, 用路径做键等于每次都重算 (~0.4-0.6 s / 次)。
 inline std::string file_content_key(const std::string & path) {
     FILE * f = gsvpath::open_read(path);
@@ -170,14 +192,6 @@ inline std::string file_content_key(const std::string & path) {
     char out[48];
     std::snprintf(out, sizeof(out), "%016llx:%zu", (unsigned long long) h, total);
     return std::string(out);
-}
-
-inline void put_u32(std::string & b, uint32_t v) {
-    for (int i = 0; i < 4; i++) b.push_back((char) ((v >> (8 * i)) & 0xFF));
-}
-inline void put_u16(std::string & b, uint16_t v) {
-    b.push_back((char) (v & 0xFF));
-    b.push_back((char) ((v >> 8) & 0xFF));
 }
 
 // dc-remove + peak normalize (target 0.708)，与 tools/frontend/tts.py 同口径
@@ -228,23 +242,15 @@ inline double wav_duration_seconds(const std::string & path) {
     return (double) data_bytes / (double) byte_rate;
 }
 
+inline int & out_sample_rate() { static int sr = kSampleRate; return sr; }
+
 inline std::string wav_bytes(const std::vector<float> & x) {
+    const uint32_t SR = (uint32_t) out_sample_rate();
     std::string out;
     const uint32_t n = (uint32_t) x.size();
     const uint32_t data_bytes = n * 2;
     out.reserve(44 + data_bytes);
-    out += "RIFF";
-    put_u32(out, 36 + data_bytes);
-    out += "WAVEfmt ";
-    put_u32(out, 16);
-    put_u16(out, 1);
-    put_u16(out, 1);
-    put_u32(out, (uint32_t) kSampleRate);
-    put_u32(out, (uint32_t) kSampleRate * 2);
-    put_u16(out, 2);
-    put_u16(out, 16);
-    out += "data";
-    put_u32(out, data_bytes);
+    wav_header(out, SR, data_bytes);
     for (float v : x) {
         const float c = std::max(-1.0f, std::min(1.0f, v));
         const int16_t s = (int16_t) (c * 32767.0f);   // 向零截断，与 numpy astype 对齐
@@ -810,7 +816,8 @@ inline bool ensure_ref(State & st, const std::string & voice, gsv_engine & eng, 
                        std::shared_ptr<const PromptPrep> & prm, SynthTiming & tm, std::string & err) {
     // 键 = voice + 参考音频**内容**哈希 (不含 prompt: prep_reference 与参考文本无关)。
     // GAG 每渲染一次就把参考音频传成新的临时路径, 所以路径绝不能进键 —— 否则永远 miss。
-    const std::string ref_key = voice + "|" + file_content_key(p.ref_path);
+    std::string ref_key = voice + "|" + file_content_key(p.ref_path);
+    if (eng.needs_speaker_embedding()) ref_key += "|" + file_content_key(p.ref_path + ".sv.f32");
     if (!st.ref_cache.get(ref_key, ref)) {
         auto rp = std::make_shared<RefPrep>();
         const double t0 = now_s();
@@ -1584,7 +1591,6 @@ inline bool synth_batch_texts_q(State & st, const SidecarCfg & side, const Synth
             u.item = i;
             u.text = seg;
             std::shared_ptr<const TextPrep> tp;
-            const double tg = now_s();
             if (!text_prep_lookup(st, seg, p.text_lang, tp)) {
                 // miss 时才碰引擎 (BERT 前向需要锁); 命中就完全省掉 sidecar + 前向
                 auto eng0 = snapshot(st);
@@ -1599,12 +1605,12 @@ inline bool synth_batch_texts_q(State & st, const SidecarCfg & side, const Synth
                     errs[i] = u.err;
                     continue;
                 }
+                t_g2p[i] += ttmp.g2p_ms;
                 t_bert[i] += ttmp.bert_ms;
                 tms[i].text_hits += ttmp.text_hits;
             } else {
                 tms[i].text_hits++;
             }
-            t_g2p[i] += (now_s() - tg) * 1000.0;
             u.g2p = tp->g2p;
             u.bert = tp->bert;
             if (const char * dbg = std::getenv("GSV_DEBUG_BATCH")) {
@@ -1690,6 +1696,20 @@ inline bool synth_batch_texts_q(State & st, const SidecarCfg & side, const Synth
                 eng2->set_dbcache(dbn, p.dbcache_thr, p.dbcache_warmup, p.dbcache_ds);
                 eng2->set_dit_alg(svc::dit_alg_of(p));
                 const double ts = now_s();
+                // v2 家族（VITS）：一步出 wav，没有独立的 vocoder 阶段。
+                // 若走 synthesize_mel（v1 API）会静默失败，导致 AR 跑完却 500。
+                if (eng2->version() != "v5") {
+                    std::vector<float> wav2;
+                    if (!eng2->synthesize(u.sem, u.g2p.phones, ref->codes, prm->phones, ref->ge,
+                                          ref->mel2, ref->mel2_T, p.steps, p.cfg, u.seed, wav2,
+                                          p.speed, p.skip_steps)) {
+                        u.err = "synthesize failed (v2)";
+                        continue;
+                    }
+                    t_syn[u.item] += (now_s() - ts) * 1000.0;
+                    u.wav = std::move(wav2);
+                    continue;  // 已完成，不经 vocoder
+                }
                 try {
                     if (!eng2->synthesize_mel(u.sem, u.g2p.phones, ref->codes, prm->phones, ref->ge,
                                               ref->mel2, ref->mel2_T, p.steps, p.cfg, u.seed, mel, melT,

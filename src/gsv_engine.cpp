@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -189,6 +190,7 @@ void gsv_engine::fea_cache_stats(int & hits, int & misses) const {
 int gsv_engine::text_dim() const { return TXT_DIM; }
 int gsv_engine::ar_vocab() const { return p->ar_vocab; }
 const std::string & gsv_engine::version() const { return p->ver; }
+bool gsv_engine::needs_speaker_embedding() const { return p->s2 && p->s2->needs_speaker_embedding(); }
 const std::string & gsv_engine::hubert_frontend() const { return p->hub_fe; }
 int gsv_engine::sample_rate() const { return p->is_v2 ? (p->s2 ? p->s2->sample_rate() : 32000) : 48000; }
 
@@ -326,6 +328,10 @@ gsv_engine * gsv_engine::load(const gsv_engine_cfg & cfg) {
         const std::string f = s.pick(cfg.s2_file, "gsv-v2sovits.gguf");
         s.s2 = gsv_v2sovits::load(f, c);
         if (!s.s2) { fprintf(stderr, "[gsv_engine] v2 SoVITS 加载失败 (%s)\n", f.c_str()); delete m; return nullptr; }
+        if (s.re->out_dim() != s.s2->gin_channels()) {
+            fprintf(stderr, "[gsv_engine] ref_enc and SoVITS conditioning dimensions differ\n");
+            delete m; return nullptr;
+        }
         if (s.s2->version() != s.ver && vb)
             printf("[gsv_engine] 注意: --version %s 与 GGUF 里的 %s 不一致 (以导出时的 KV 为准)\n",
                    s.ver.c_str(), s.s2->version().c_str());
@@ -374,13 +380,20 @@ gsv_engine * gsv_engine::load(const gsv_engine_cfg & cfg) {
     return m;
 }
 
+void gsv_engine::release_reference_models() {
+    delete p->hub;  p->hub = nullptr;
+    delete p->dhub; p->dhub = nullptr;
+    delete p->re;   p->re = nullptr;
+    delete p->rc;   p->rc = nullptr;
+}
+
 bool gsv_engine::prep_reference(const std::string & wav_path,
                                 std::vector<int32_t> & prompt_codes,
                                 std::vector<float> & ge,
                                 std::vector<float> & mel2, int & mel2_T) {
     impl & s = *p;
     prompt_codes.clear(); ge.clear(); mel2.clear(); mel2_T = 0;
-    if (!s.ready) return false;
+    if (!s.ready || !s.re || (!s.hub && !s.dhub)) return false;
 
     std::vector<float> raw;
     int sr = 0;
@@ -431,6 +444,16 @@ bool gsv_engine::prep_reference(const std::string & wav_path,
         fprintf(stderr, "[gsv_engine] ref_enc 失败\n");
         return false;
     }
+    if (needs_speaker_embedding()) {
+        std::vector<float> speaker(20480);
+        std::ifstream input(wav_path + ".sv.f32", std::ios::binary);
+        if (!input.read((char *) speaker.data(), speaker.size() * sizeof(float)) ||
+            input.peek() != std::char_traits<char>::eof() || !s.s2->add_speaker_embedding(ge, speaker)) {
+            fprintf(stderr, "[gsv_engine] expected a valid ERes2NetV2 embedding in %s.sv.f32 (ge=%zu)\n",
+                    wav_path.c_str(), ge.size());
+            return false;
+        }
+    }
 
     // (c) 32k -> mel_fn_v4 -> norm_spec (torch 布局, DiT 的 prompt mel 直接用)
     //     v2 不用 DiT，省掉这一步（mel2 留空）
@@ -449,7 +472,7 @@ bool gsv_engine::prep_reference(const std::string & wav_path,
     }
     if (s.cfg.verbose)
         printf("[gsv_engine] prep_reference: codes=%zu ge[%d] mel2[100,%d]\n",
-               prompt_codes.size(), TXT_DIM, mel2_T);
+               prompt_codes.size(), (int)ge.size(), mel2_T);
     return true;
 }
 
@@ -458,7 +481,10 @@ bool gsv_engine::bert_feature(const std::vector<int32_t> & ids,
                               std::vector<float> & feat1024) {
     impl & s = *p;
     feat1024.clear();
-    if (!s.ready || ids.empty() || word2ph.empty()) return false;
+    if (!s.ready || !s.bert || s.bert->hidden() != 1024 || ids.empty() || word2ph.empty()) return false;
+    if (ids.size() != word2ph.size() + 2 || ids.size() > (size_t) s.bert->max_pos()) return false;
+    for (int id : ids) if (id < 0 || id >= s.bert->vocab_size()) return false;
+    for (int n : word2ph) if (n < 0) return false;
 
     // encode_feat: hidden_states[-3], 已去 CLS/SEP -> [1024, L-2] 行主
     std::vector<float> feat;
@@ -554,9 +580,11 @@ bool gsv_engine::ar_generate_batch(const std::vector<ar_batch_item> & items,
                                    int max_steps, int early_stop, uint64_t seed,
                                    std::vector<std::vector<int32_t>> & sems,
                                    const std::vector<uint64_t> * seeds,
-                                   const gsv_sampler_cfg * sampler) {
+                                   const gsv_sampler_cfg * sampler,
+                                   std::vector<int> * skipped_phones) {
     impl & s = *p;
     sems.assign(items.size(), {});
+    if (skipped_phones) skipped_phones->clear();
     if (!s.ready || items.empty()) return false;
     if (prompt_phones.empty()) {
         fprintf(stderr, "[gsv_engine] ar_generate_batch: prompt_phones is empty\n");
@@ -596,7 +624,8 @@ bool gsv_engine::ar_generate_batch(const std::vector<ar_batch_item> & items,
     }
 
     gsv_sampler_cfg sc = sampler ? *sampler : gsv_sampler_cfg();
-    auto res = s.ar->generate(reqs, sc, seed, early_stop, max_steps, nullptr, seeds);
+    auto res = s.ar->generate(reqs, sc, seed, early_stop, max_steps, nullptr, seeds,
+                              skipped_phones ? (int) prompt_phones.size() : -1);
     if (res.tokens.size() != reqs.size()) {
         fprintf(stderr, "[gsv_engine] ar_generate_batch: got %zu/%zu sequences\n",
                 res.tokens.size(), reqs.size());
@@ -608,6 +637,7 @@ bool gsv_engine::ar_generate_batch(const std::vector<ar_batch_item> & items,
         sems[i].assign(all.begin() + skip, all.end());
     }
     // 批量 KV 是 B 倍大小；解完立即归还，避免后续 DiT/vocoder 显存紧张
+    if (skipped_phones) skipped_phones->swap(res.skipped_phones);
     s.ar->release_cache();
     if (s.cfg.verbose)
         printf("[gsv_engine] ar_generate_batch: %zu seqs, prompt %zu + target (first %zu) -> sem %zu\n",
@@ -811,10 +841,16 @@ bool gsv_engine::synthesize(const std::vector<int32_t> & sem,
     // 与 repo 的 SynthesizerTrn.decode(codes, text, refer=…, noise_scale=…) 同义。
     if (s.is_v2) {
         wav.clear();
-        if (!s.ready || !s.s2) return false;
-        if (sem.empty()) return false;
-        if (ge.size() != (size_t) TXT_DIM) {
-            fprintf(stderr, "[gsv_engine] ge 尺寸 %zu != %d\n", ge.size(), TXT_DIM);
+        if (!s.ready || !s.s2) {
+            fprintf(stderr, "[gsv_engine] v2 pre: ready=%d s2=%p (静默守卫 1)\n", (int) s.ready, (void *) s.s2);
+            return false;
+        }
+        if (sem.empty()) {
+            fprintf(stderr, "[gsv_engine] v2 pre: sem 为空, phones=%zu ge=%zu (静默守卫 2)\n", phones.size(), ge.size());
+            return false;
+        }
+        if (ge.size() != (size_t) s.s2->gin_channels()) {
+            fprintf(stderr, "[gsv_engine] ge 尺寸 %zu != %d\n", ge.size(), s.s2->gin_channels());
             return false;
         }
         if (phones.empty()) {

@@ -23,7 +23,7 @@ public:
     ~gsv_refenc();
 
     int in_dim()  const;      // 704
-    int out_dim() const;      // 512
+    int out_dim() const;      // 512 或 1024，由 ref_enc.fc.fc.weight 决定
 
     // spec: [in_dim, T] ggml 布局 (idx = c + t*in_dim) —— 即 refer[:, :704] 的逐帧通道向量
     // mask: [T], 1 = 有效帧, 0 = padding (与 refer_mask 同义; 参考实现在入口做 spec*mask)

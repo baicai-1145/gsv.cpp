@@ -14,6 +14,13 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#define GSV_ENCP_FAST_X86 1
+#else
+#define GSV_ENCP_FAST_X86 0
+#endif
+
 // enc_p (V5 TextEncoder + MRTE)
 //   ssl_proj (1x1 conv 768→192) → Encoder×3 → text_embedding(732→192) → Encoder×6
 //   MRTE (c_pre 192→512 → cross-attn heads=4 dk=128 + cpre 残差 + ge → c_post 512→192)
@@ -43,6 +50,202 @@ static const int HID = 192, FLT = 768, NHEAD = 2, DK = 96;
 static const int WIN = 4, K_FFN = 3;
 static const int N_SSL = 3, N_TXT = 6, N_E2 = 3;
 
+// Optional GSV_FAST_ENCP=1 CPU path (Linux x86_64, AVX512F/DQ/BW/VL).
+// Custom op: q,k,v [HID,T] + F32 rel_k,rel_v [DK,2*WIN+1] -> fused rel-pos
+// attention output [HID,T]. Full-length qk/pv stay full; rel_k/rel_v are
+// applied only for |ki-tq| <= WIN. No O(T^2) graph/backend tensor is created.
+#if GSV_ENCP_FAST_X86
+#define GSV_ENCP_AVX512_ATTR __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")))
+
+// exp(x) for x <= 0, degree-7 Taylor after range reduction by ln(2).
+GSV_ENCP_AVX512_ATTR __attribute__((always_inline))
+static inline __m512 gsv_fast_exp512_neg(__m512 x) {
+    x = _mm512_max_ps(x, _mm512_set1_ps(-80.0f));
+    const __m512 log2e = _mm512_set1_ps(1.4426950408889634f);
+    const __m512 ln2   = _mm512_set1_ps(0.6931471805599453f);
+    __m512 fx = _mm512_mul_ps(x, log2e);
+    __m512i n = _mm512_cvtps_epi32(fx);
+    __m512 z  = _mm512_cvtepi32_ps(n);
+    __m512 r  = _mm512_fnmadd_ps(z, ln2, x);
+    __m512 p  = _mm512_set1_ps(1.0f / 5040.0f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 720.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    __m512i pow2i = _mm512_slli_epi32(_mm512_add_epi32(n, _mm512_set1_epi32(127)), 23);
+    return _mm512_mul_ps(p, _mm512_castsi512_ps(pow2i));
+}
+
+GSV_ENCP_AVX512_ATTR __attribute__((always_inline))
+static inline void gsv_softmax_row512(float * s, int n) {
+    __m512 mx = _mm512_set1_ps(-__builtin_inff());
+    int i = 0;
+    for (; i + 16 <= n; i += 16)
+        mx = _mm512_max_ps(mx, _mm512_loadu_ps(s + i));
+    if (i < n) {
+        const int rem = n - i;
+        const __mmask16 m = (__mmask16) ((1u << rem) - 1u);
+        mx = _mm512_max_ps(mx, _mm512_mask_loadu_ps(_mm512_set1_ps(-__builtin_inff()), m, s + i));
+    }
+    const __m512 maxb = _mm512_set1_ps(_mm512_reduce_max_ps(mx));
+    __m512 sumv = _mm512_setzero_ps();
+    i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 e = gsv_fast_exp512_neg(_mm512_sub_ps(_mm512_loadu_ps(s + i), maxb));
+        _mm512_storeu_ps(s + i, e);
+        sumv = _mm512_add_ps(sumv, e);
+    }
+    if (i < n) {
+        const int rem = n - i;
+        const __mmask16 m = (__mmask16) ((1u << rem) - 1u);
+        __m512 e = gsv_fast_exp512_neg(_mm512_sub_ps(_mm512_maskz_loadu_ps(m, s + i), maxb));
+        e = _mm512_maskz_mov_ps(m, e);
+        _mm512_mask_storeu_ps(s + i, m, e);
+        sumv = _mm512_add_ps(sumv, e);
+    }
+    const __m512 invv = _mm512_set1_ps(1.0f / _mm512_reduce_add_ps(sumv));
+    i = 0;
+    for (; i + 16 <= n; i += 16)
+        _mm512_storeu_ps(s + i, _mm512_mul_ps(_mm512_loadu_ps(s + i), invv));
+    if (i < n) {
+        const int rem = n - i;
+        const __mmask16 m = (__mmask16) ((1u << rem) - 1u);
+        __m512 v = _mm512_mul_ps(_mm512_maskz_loadu_ps(m, s + i), invv);
+        _mm512_mask_storeu_ps(s + i, m, v);
+    }
+}
+
+// GGML custom op callback: dst [HID,T]; srcs: q,k,v [HID,T], ek,ev [DK,WIN2].
+GSV_ENCP_AVX512_ATTR
+static void gsv_fast_rel_mha_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const ggml_tensor * qt = dst->src[0];
+    const ggml_tensor * kt = dst->src[1];
+    const ggml_tensor * vt = dst->src[2];
+    const ggml_tensor * ekt = dst->src[3];
+    const ggml_tensor * evt = dst->src[4];
+    const float * q = (const float *) qt->data;
+    const float * k = (const float *) kt->data;
+    const float * v = (const float *) vt->data;
+    const float * ek = (const float *) ekt->data;
+    const float * ev = (const float *) evt->data;
+    float * out = (float *) dst->data;
+    const int T = (int) dst->ne[1];
+    if (T <= 0) return;
+    const float scale = 1.0f / std::sqrt((float) DK);
+    const int blocks = (T + 3) / 4;
+    const int b0 = (int) ((int64_t) blocks * ith / nth);
+    const int b1 = (int) ((int64_t) blocks * (ith + 1) / nth);
+    if (b0 >= b1) return;
+    std::vector<float> scores_buf((size_t) 4 * (size_t) T);
+    float * scores = scores_buf.data();
+
+    for (int b = b0; b < b1; ++b) {
+        const int t00 = b * 4;
+        const int nq = (T - t00) < 4 ? (T - t00) : 4;
+        for (int h = 0; h < NHEAD; ++h) {
+            const int hoff = h * DK;
+            __m512 qv[4][6];
+            for (int j = 0; j < 4; ++j) {
+                if (j < nq) {
+                    const float * qp = q + (size_t) (t00 + j) * HID + hoff;
+                    #pragma GCC unroll 6
+                    for (int c = 0; c < 6; ++c) qv[j][c] = _mm512_loadu_ps(qp + c * 16);
+                } else {
+                    #pragma GCC unroll 6
+                    for (int c = 0; c < 6; ++c) qv[j][c] = _mm512_setzero_ps();
+                }
+            }
+            float relk[4][2 * WIN + 1];
+            for (int j = 0; j < nq; ++j) {
+                for (int w = 0; w < 2 * WIN + 1; ++w) {
+                    const float * ep = ek + (size_t) w * DK;
+                    __m512 a = _mm512_setzero_ps();
+                    #pragma GCC unroll 6
+                    for (int c = 0; c < 6; ++c)
+                        a = _mm512_fmadd_ps(qv[j][c], _mm512_loadu_ps(ep + c * 16), a);
+                    relk[j][w] = scale * _mm512_reduce_add_ps(a);
+                }
+            }
+            float * s0 = scores;
+            float * s1 = scores + T;
+            float * s2 = scores + 2 * T;
+            float * s3 = scores + 3 * T;
+            for (int ki = 0; ki < T; ++ki) {
+                const float * kp = k + (size_t) ki * HID + hoff;
+                __m512 a0 = _mm512_setzero_ps();
+                __m512 a1 = _mm512_setzero_ps();
+                __m512 a2 = _mm512_setzero_ps();
+                __m512 a3 = _mm512_setzero_ps();
+                #pragma GCC unroll 6
+                for (int c = 0; c < 6; ++c) {
+                    __m512 kv = _mm512_loadu_ps(kp + c * 16);
+                    a0 = _mm512_fmadd_ps(qv[0][c], kv, a0);
+                    a1 = _mm512_fmadd_ps(qv[1][c], kv, a1);
+                    a2 = _mm512_fmadd_ps(qv[2][c], kv, a2);
+                    a3 = _mm512_fmadd_ps(qv[3][c], kv, a3);
+                }
+                s0[ki] = scale * _mm512_reduce_add_ps(a0);
+                s1[ki] = scale * _mm512_reduce_add_ps(a1);
+                s2[ki] = scale * _mm512_reduce_add_ps(a2);
+                s3[ki] = scale * _mm512_reduce_add_ps(a3);
+            }
+            for (int j = 0; j < nq; ++j) {
+                float * sj = scores + j * T;
+                const int tq = t00 + j;
+                for (int w = 0; w < 2 * WIN + 1; ++w) {
+                    const int ki = tq + (w - WIN);
+                    if (ki >= 0 && ki < T) sj[ki] += relk[j][w];
+                }
+                gsv_softmax_row512(sj, T);
+            }
+            __m512 o[4][6];
+            for (int j = 0; j < 4; ++j)
+                #pragma GCC unroll 6
+                for (int c = 0; c < 6; ++c) o[j][c] = _mm512_setzero_ps();
+            for (int ki = 0; ki < T; ++ki) {
+                const float * vp = v + (size_t) ki * HID + hoff;
+                const __m512 p0 = _mm512_set1_ps(s0[ki]);
+                const __m512 p1 = _mm512_set1_ps(s1[ki]);
+                const __m512 p2 = _mm512_set1_ps(s2[ki]);
+                const __m512 p3 = _mm512_set1_ps(s3[ki]);
+                #pragma GCC unroll 6
+                for (int c = 0; c < 6; ++c) {
+                    __m512 vv = _mm512_loadu_ps(vp + c * 16);
+                    o[0][c] = _mm512_fmadd_ps(p0, vv, o[0][c]);
+                    o[1][c] = _mm512_fmadd_ps(p1, vv, o[1][c]);
+                    o[2][c] = _mm512_fmadd_ps(p2, vv, o[2][c]);
+                    o[3][c] = _mm512_fmadd_ps(p3, vv, o[3][c]);
+                }
+            }
+            for (int j = 0; j < nq; ++j) {
+                float * sj = scores + j * T;
+                const int tq = t00 + j;
+                for (int w = 0; w < 2 * WIN + 1; ++w) {
+                    const int ki = tq + (w - WIN);
+                    if (ki >= 0 && ki < T) {
+                        const __m512 pv = _mm512_set1_ps(sj[ki]);
+                        const float * ep = ev + (size_t) w * DK;
+                        #pragma GCC unroll 6
+                        for (int c = 0; c < 6; ++c)
+                            o[j][c] = _mm512_fmadd_ps(pv, _mm512_loadu_ps(ep + c * 16), o[j][c]);
+                    }
+                }
+            }
+            for (int j = 0; j < nq; ++j) {
+                float * op = out + (size_t) (t00 + j) * HID + hoff;
+                #pragma GCC unroll 6
+                for (int c = 0; c < 6; ++c)
+                    _mm512_storeu_ps(op + c * 16, o[j][c]);
+            }
+        }
+    }
+}
+#endif
+
 struct gsv_encp::impl {
     ggml_backend_t backend = nullptr;
     ggml_backend_t s_back = nullptr;
@@ -63,6 +266,16 @@ struct gsv_encp::impl {
 
     int n_threads = 0;
     bool verbose = false;
+    bool low_ram = false;
+    bool fast_cpu = false;   // GSV_FAST_ENCP=1 on Linux x86_64 CPU with AVX512F/DQ/BW/VL
+
+    void release_graph() {
+        if (galloc) ggml_gallocr_free(galloc);
+        if (gctx) ggml_free(gctx);
+        galloc = nullptr; gctx = nullptr; g = nullptr;
+        t_y = t_text = t_ge = t_m = t_logs = t_ym = nullptr;
+        T = NT = 0;
+    }
 
     ggml_tensor * need(const char * n) const {
         ggml_tensor * t = ggml_get_tensor(wctx, n);
@@ -98,6 +311,32 @@ struct gsv_encp::impl {
         const float scale = 1.0f / std::sqrt((float) DK);
 
         ggml_tensor * attn_cat = nullptr;
+#if GSV_ENCP_FAST_X86
+        if (fast_cpu) {
+            ggml_tensor * ek = W1("emb_rel_k");
+            ggml_tensor * ev = W1("emb_rel_v");
+            if (ek->type != GGML_TYPE_F32) ek = ggml_cast(c, ek, GGML_TYPE_F32);
+            if (ev->type != GGML_TYPE_F32) ev = ggml_cast(c, ev, GGML_TYPE_F32);
+            const bool ok =
+                q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+                q->nb[0] == sizeof(float) && q->nb[1] == (size_t) HID * sizeof(float) &&
+                k->nb[0] == sizeof(float) && k->nb[1] == (size_t) HID * sizeof(float) &&
+                v->nb[0] == sizeof(float) && v->nb[1] == (size_t) HID * sizeof(float) &&
+                ek->type == GGML_TYPE_F32 && ev->type == GGML_TYPE_F32 &&
+                ek->ne[0] == DK && ek->ne[1] == 2 * WIN + 1 &&
+                ev->ne[0] == DK && ev->ne[1] == 2 * WIN + 1 &&
+                ek->nb[0] == sizeof(float) && ek->nb[1] == (size_t) DK * sizeof(float) &&
+                ev->nb[0] == sizeof(float) && ev->nb[1] == (size_t) DK * sizeof(float);
+            if (ok) {
+                ggml_tensor * args[5] = { q, k, v, ek, ev };
+                attn_cat = ggml_custom_4d(c, GGML_TYPE_F32, HID, T, 1, 1,
+                                          args, 5, gsv_fast_rel_mha_op,
+                                          GGML_N_TASKS_MAX, nullptr);
+                return ggml_add(c, ggml_mul_mat(c,
+                        ggml_reshape_2d(c, W1("conv_o.weight"), HID, HID), attn_cat), W1("conv_o.bias"));
+            }
+        }
+#endif
         const bool dbg = getenv("GSV_ENCP_DEBUG") && strcmp(seg, "enc_p.encoder_ssl") == 0 && li == 0;
         for (int h = 0; h < NHEAD; h++) {
             const size_t off = (size_t) h * DK * 4;
@@ -111,7 +350,7 @@ struct gsv_encp::impl {
             // Short sequences (T <= WIN): the original pad width T-WIN-1 is negative. torch's
             // _get_relative_embeddings clamps it to 0 and slices the embedding instead, so take
             // the [WIN+1-T, WIN+1-T+2T-1) row window here and skip the zero padding.
-            const bool short_seq = (T < WIN + 1);
+            const bool short_seq = (T <= WIN + 1);
             const int rel_off = short_seq ? (WIN + 1 - T) : 0;
             ggml_tensor * ek_use = ek;
             if (short_seq) {
@@ -133,9 +372,12 @@ struct gsv_encp::impl {
             ggml_tensor * z1 = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, T);
             ggml_set_name(z1, zname("z1", seg, li).c_str()); ggml_set_input(z1);
             ggml_tensor * flat = ggml_reshape_1d(c, ggml_concat(c, xg, z1, 0), (int64_t) T * 2 * T);
-            ggml_tensor * z2 = ggml_new_tensor_1d(c, GGML_TYPE_F32, T - 1);
-            ggml_set_name(z2, zname("z2", seg, li).c_str()); ggml_set_input(z2);
-            ggml_tensor * flat2 = ggml_concat(c, flat, z2, 0);                   // [T*2T + T-1]
+            ggml_tensor * flat2 = flat;
+            if (T > 1) {
+                ggml_tensor * z2 = ggml_new_tensor_1d(c, GGML_TYPE_F32, T - 1);
+                ggml_set_name(z2, zname("z2", seg, li).c_str()); ggml_set_input(z2);
+                flat2 = ggml_concat(c, flat, z2, 0);
+            }
             ggml_tensor * rs = ggml_reshape_2d(c, flat2, 2 * T - 1, T + 1);
             ggml_tensor * A = ggml_view_2d(c, rs, T, T, (size_t)(2 * T - 1) * 4, (size_t)(T - 1) * 4);
             // numpy dump [i,j] = ggml elem(i0=j, i1=i) = [tq=i, ki=j]; 实测 A == torch rel([tq,ki]) ✓
@@ -171,9 +413,13 @@ struct gsv_encp::impl {
             }
             // p flat[ki + tq*T] = torch p_t[tq, ki] 行主 flat[tq*T + ki] ✓ 直接复刻
             // _abs_to_rel: pad right (T-1) → flatten → pad left T → reshape [2T, T] → [:, 1:]
-            ggml_tensor * zp = ggml_new_tensor_2d(c, GGML_TYPE_F32, T - 1, T);
-            ggml_set_name(zp, zname("zp", seg, li).c_str()); ggml_set_input(zp);
-            ggml_tensor * flatp = ggml_reshape_1d(c, ggml_concat(c, p, zp, 0), (int64_t) T * (2 * T - 1));
+            ggml_tensor * padded = p;
+            if (T > 1) {
+                ggml_tensor * zp = ggml_new_tensor_2d(c, GGML_TYPE_F32, T - 1, T);
+                ggml_set_name(zp, zname("zp", seg, li).c_str()); ggml_set_input(zp);
+                padded = ggml_concat(c, p, zp, 0);
+            }
+            ggml_tensor * flatp = ggml_reshape_1d(c, padded, (int64_t) T * (2 * T - 1));
             ggml_tensor * z3 = ggml_new_tensor_1d(c, GGML_TYPE_F32, T);
             ggml_set_name(z3, zname("z3", seg, li).c_str()); ggml_set_input(z3);
             ggml_tensor * flatp2 = ggml_concat(c, z3, flatp, 0);                 // [T*2T]
@@ -201,6 +447,29 @@ struct gsv_encp::impl {
         snprintf(n2b, sizeof(n2b), "%s.ffn_layers.%d.conv_2.bias", seg, li);
         ggml_tensor * xt = ggml_cont(c, ggml_permute(c, x, 1, 0, 2, 3));   // [T, C] (ne0=T)
         ggml_tensor * w1 = need(n1w);   // ne=[K, HID, FLT]
+        if (fast_cpu) {
+            ggml_tensor * w2 = need(n2w);
+            auto fp32 = [&](ggml_tensor * t) { return t->type == GGML_TYPE_F32 ? t : ggml_cast(c, t, GGML_TYPE_F32); };
+            ggml_tensor * a = ggml_conv_direct_1d(c,fp32(w1),xt,fp32(need(n1b)),K_FFN/2,1,0.f);
+            ggml_tensor * y = ggml_conv_direct_1d(c,fp32(w2),ggml_relu(c,a),fp32(need(n2b)),K_FFN/2,1,0.f);
+#ifdef GGML_CONV_DIRECT_1D_MIXED
+            const char * mixed = getenv("GSV_ENCP_FFN");
+            if (mixed && strcmp(mixed, "1") == 0) {
+                ggml_conv_direct_1d_set_mixed(a);
+                ggml_conv_direct_1d_set_mixed(y);
+            }
+#ifdef GGML_CPU_CONV_DIRECT_1D_FFN
+            // With q8-fast, keep the encoder in FP32 unless explicitly
+            // asked for BF16. GSV_ENCP_FFN=0 retains the direct reference.
+            const char * filters = getenv("GSV_V2_FILTERS");
+            if (!mixed && filters && strcmp(filters, "q8-fast") == 0) {
+                ggml_cpu_conv_direct_1d_use_ffn(a);
+                ggml_cpu_conv_direct_1d_use_ffn(y);
+            }
+#endif
+#endif
+            return ggml_cont(c,ggml_permute(c,y,1,0,2,3));
+        }
         ggml_tensor * im = ggml_im2col_fast_1d(c, w1, xt, 1, K_FFN / 2, 1, GGML_TYPE_F32, 1);
         ggml_tensor * mm = ggml_mul_mat(c,
                 ggml_reshape_2d(c, im, im->ne[0], im->ne[1] * im->ne[2]),
@@ -338,8 +607,7 @@ struct gsv_encp::impl {
         if (!galloc) galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(s_back));
         if (!ggml_gallocr_alloc_graph(galloc, g)) {
             fprintf(stderr, "[gsv_encp] galloc alloc_graph failed (T=%d NT=%d)\n", T, NT);
-            ggml_free(gctx); gctx = nullptr; g = nullptr;
-            t_m = t_logs = nullptr;
+            release_graph();
         }
     }
 };
@@ -347,8 +615,7 @@ struct gsv_encp::impl {
 gsv_encp::gsv_encp() : p(new impl) {}
 gsv_encp::~gsv_encp() {
     impl & s = *p;
-    if (s.galloc) ggml_gallocr_free(s.galloc);
-    if (s.gctx) ggml_free(s.gctx);
+    s.release_graph();
     if (s.backend) ggml_backend_free(s.backend);
     if (s.wbuf) ggml_backend_buffer_free(s.wbuf);
     if (s.gf) gguf_free(s.gf);
@@ -363,6 +630,7 @@ gsv_encp * gsv_encp::load(const std::string & gguf_path, const gsv_encp_cfg & cf
     impl & s = *m->p;
     s.n_threads = cfg.n_threads;
     s.verbose = cfg.verbose;
+    s.low_ram = cfg.low_ram;
 
     ggml_backend_dev_t dev = nullptr;
     {
@@ -395,6 +663,24 @@ if (!dev) { fprintf(stderr, "[gsv_encp] no usable backend device\n"); delete m; 
     if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && cfg.n_threads > 0)
         ggml_backend_cpu_set_n_threads(s.backend, cfg.n_threads);
     s.s_back = s.backend;
+#if GSV_ENCP_FAST_X86
+    {
+        const char * fast_env = getenv("GSV_FAST_ENCP");
+        const bool want_fast = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                               fast_env && strcmp(fast_env, "1") == 0;
+        if (want_fast) {
+            __builtin_cpu_init();
+            s.fast_cpu = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+                         __builtin_cpu_supports("avx512f") &&
+                         __builtin_cpu_supports("avx512dq") &&
+                         __builtin_cpu_supports("avx512bw") &&
+                         __builtin_cpu_supports("avx512vl");
+            if (!s.fast_cpu)
+                fprintf(stderr, "[gsv_encp] GSV_FAST_ENCP=1 ignored: CPU lacks AVX512F/DQ/BW/VL\n");
+        }
+        if (cfg.verbose) printf("[gsv_encp] fast encp: %s\n", s.fast_cpu ? "on" : "off");
+    }
+#endif
 
     gguf_init_params gip = { /*no_alloc*/ true, &s.wctx };
     s.gf = gguf_init_from_file(gguf_path.c_str(), gip);
@@ -435,9 +721,7 @@ bool gsv_encp::encode(const float * y, int T, const int32_t * text, int n_text,
     impl & s = *p;
     if (T <= 0 || n_text <= 0) { fprintf(stderr, "[gsv_encp] bad T/NT\n"); return false; }
     if (T != s.T || n_text != s.NT) {
-        if (s.galloc) { ggml_gallocr_free(s.galloc); s.galloc = nullptr; }
-        if (s.gctx) { ggml_free(s.gctx); s.gctx = nullptr; }
-        s.g = nullptr; s.t_y = s.t_text = s.t_ge = s.t_m = s.t_logs = s.t_ym = nullptr;
+        s.release_graph();
         s.build_graph(T, n_text);
         if (!s.g) { fprintf(stderr, "[gsv_encp] build_graph failed\n"); return false; }
         if (s.verbose) printf("[gsv_encp] graph rebuilt for T=%d NT=%d\n", T, n_text);
@@ -462,7 +746,11 @@ bool gsv_encp::encode(const float * y, int T, const int32_t * text, int n_text,
             ggml_backend_tensor_set(z, zbuf.data(), 0, zbuf.size() * 4);
         }
     }
-    ggml_backend_graph_compute(s.backend, s.g);
+    if (ggml_backend_graph_compute(s.backend, s.g) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "[gsv_encp] graph compute failed\n");
+        s.release_graph();
+        return false;
+    }
     if (getenv("GSV_ENCP_DEBUG")) {
         // 阶段转储 (对拍用): ggml [C,T] flat[c + t*C] → numpy reshape(T,C).T
         const char * dbg_names[] = { "dbg_y0", "dbg_stage_ssl", "dbg_stage_temb", "dbg_stage_text",
@@ -499,6 +787,7 @@ bool gsv_encp::encode(const float * y, int T, const int32_t * text, int n_text,
                     (*out_y)[(size_t) c * T + t] = tmp[(size_t) t * 192 + c];
         }
     }
+    if (s.low_ram) s.release_graph();
     // speed != 1: repo 在 Encoder.forward 末尾对 hidden 做 F.interpolate(mode="linear") 再 proj。
     // proj 是逐帧线性的，所以直接对 m/logs/y 做同样的时间插值即可（权重和为 1，bias 不变）。
     if (speed > 0.0f && std::fabs(speed - 1.0f) > 1e-6f) {

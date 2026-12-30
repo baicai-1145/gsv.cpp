@@ -10,15 +10,18 @@
 //     --speed S        enc_p 的时间缩放（默认 1.0）
 //     --ar-max N       AR 最多生成多少 semantic token（默认 2000，~8s 音频约 220）
 //     --ar-file PATH   覆盖 AR 的 GGUF（对比 q8 / f16）
+//     --bert-file PATH 在线计算 BERT，需要 [prompt_]bert_ids.i32 和 [prompt_]word2ph.i32
 //     --seed N         z_p 噪声种子（默认 12345）
 //     --noise N        noise_scale（默认 0.5）
 //     --dump           把本侧中间量写到 fixture_dir/ours_*.f32（供 python 侧复算/出报告）
+//     --decoder-only   直接用 z_ref / ge_ref / wav_ref 检查解码器，隔离上游误差
 //
 // fixture 约定（raw little-endian，行主；torch 布局 [C,T] = c*T + t）:
 //   ssl.f32        [768, Th]      python: cnhuhbert(16k + 0.3s 零尾) 的 last_hidden_state.T
 //   codes_ref.i32  [Tc]           python: vits.extract_latent(ssl)
 //   spec704.f32    [704, Ts]      python: spectrogram_torch(32k, maxx norm)[:, :704]
-//   ge_ref.f32     [512]          python: vits.ref_enc(spec)
+//   ge_ref.f32     [gin]          python: 最终条件（Pro 系列包含声纹）
+//   sv.f32         [20480]        若从 spec 重算 Pro 条件，需要 ERes2NetV2 向量
 //   phones.i32     [P]            python: 目标文本音素
 //   prompt_codes.i32 [Tc] / prompt_phones.i32 / prompt_bert.f32 [1024,Pp]
 //   bert.f32       [1024, P]      目标文本 BERT 特征（AR 用）
@@ -95,18 +98,18 @@ int main(int argc, char ** argv) {
     if (argc < 3) {
         printf("usage: probe_v2sovits <s2.gguf> <fixture_dir> [--models DIR] [--ref-wav PATH]\n"
                "                      [--threads N] [--bench N] [--ar-bench N] [--ar-max N] [--ar-file PATH]\n"
-               "                      [--speed S] [--seed N]\n"
-               "                      [--noise N] [--dump]\n");
+               "                      [--speed S] [--seed N] [--bert-file PATH]\n"
+               "                      [--noise N] [--dump] [--decoder-only]\n");
         return 2;
     }
-    std::string ec_ar_file;
+    std::string ec_ar_file, bert_file;
     const std::string s2_path = argv[1];
     const std::string fix = argv[2];
     std::string models, ref_wav;
     int threads = 0, bench = 1, ar_bench = 1, ar_max = 2000;
     double speed = 1.0, noise = 0.5;
     uint64_t seed = 12345;
-    bool dump = false;
+    bool dump = false, decoder_only = false;
     for (int i = 3; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -117,10 +120,12 @@ int main(int argc, char ** argv) {
         else if (a == "--ar-bench") ar_bench = std::max(1, std::atoi(next().c_str()));
         else if (a == "--ar-max") ar_max = std::max(1, std::atoi(next().c_str()));
         else if (a == "--ar-file") ec_ar_file = next();
+        else if (a == "--bert-file") bert_file = next();
         else if (a == "--speed") speed = std::atof(next().c_str());
         else if (a == "--seed") seed = (uint64_t) std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--noise") noise = std::atof(next().c_str());
         else if (a == "--dump") dump = true;
+        else if (a == "--decoder-only") decoder_only = true;
         else { printf("unknown arg %s\n", a.c_str()); return 2; }
     }
     const std::string dir = fix + "/";
@@ -131,6 +136,28 @@ int main(int argc, char ** argv) {
     gsv_v2sovits * s2 = gsv_v2sovits::load(s2_path, cfg);
     if (!s2) { printf("load failed\n"); return 1; }
     const int SR = s2->sample_rate();
+    const size_t gin = s2->gin_channels();
+    if (decoder_only) {
+        std::vector<float> z, ge, wav, ref;
+        bool ok = read_f32(dir+"ge_ref.f32",ge) && ge.size()==gin &&
+                  read_f32(dir+"z_ref.f32",z) && !z.empty() && z.size()%192==0 &&
+                  read_f32(dir+"wav_ref.f32",ref) && ref.size()==z.size()/192*s2->upsample() &&
+                  s2->decode_wav(z.data(),int(z.size()/192),ge.data(),wav) && wav.size()==ref.size();
+        if (ok) {
+            cmp("decoder",wav,ref);
+            if (dump) write_f32(dir+"ours_decoder.f32",wav);
+            double power=0, noise_power=0;
+            for (size_t i=0; i<ref.size(); ++i) {
+                double diff=double(wav[i])-ref[i];
+                power+=double(ref[i])*ref[i];
+                noise_power+=diff*diff;
+            }
+            printf("decoder SNR %.2f dB\n",10*std::log10(power/noise_power));
+            ok = power>0 && noise_power < power*1e-4; // FP32 vs upstream, at least 40 dB.
+        }
+        delete s2;
+        return ok ? 0 : 1;
+    }
     printf("\n== v2 SoVITS: version=%s sr=%d upsample=%d codebook=%d frame_rate=%d\n",
            s2->version().c_str(), SR, s2->upsample(), s2->codebook_size(), s2->frame_rate());
 
@@ -171,6 +198,15 @@ int main(int argc, char ** argv) {
         std::vector<float> my_ge;
         const auto t0 = std::chrono::steady_clock::now();
         if (!re->encode(spec_gg.data(), fm.data(), Ts, my_ge)) { printf("ref_enc FAIL\n"); return 1; }
+        if (s2->needs_speaker_embedding()) {
+            std::vector<float> sv;
+            if (!read_f32(dir + "sv.f32", sv) || !s2->add_speaker_embedding(my_ge, sv)) {
+                fprintf(stderr, "expected sv.f32 (20480 floats) for %s\n", s2->version().c_str());
+                delete re;
+                delete s2;
+                return 1;
+            }
+        }
         const double ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
         printf("\n[2] ref_enc: spec[704,%d] -> ge[%zu] (%.1f ms)\n", Ts, my_ge.size(), ms);
@@ -187,7 +223,7 @@ int main(int argc, char ** argv) {
     // ---------------- 3) enc_p ----------------
     std::vector<float> m, logs;
     const bool have_phones = read_i32(dir + "phones.i32", phones) && !phones.empty();
-    if (have_phones && !codes.empty() && ge.size() == 512) {
+    if (have_phones && !codes.empty() && ge.size() == gin) {
         const auto t0 = std::chrono::steady_clock::now();
         const bool ok = s2->encode_p(codes.data(), (int) codes.size(), phones.data(),
                                      (int) phones.size(), ge.data(), m, logs, T, speed);
@@ -206,7 +242,7 @@ int main(int argc, char ** argv) {
     }
 
     // ---------------- 4) flow + dec ----------------
-    if (T > 0 && ge.size() == 512) {
+    if (T > 0 && ge.size() == gin) {
         std::vector<float> zp, z, z_ref, wav_ref;
         if (read_f32(dir + "zp_ref.f32", zp) && zp.size() == (size_t) 192 * T) {
             printf("\n[4] 用 fixture zp_ref[192,%d]\n", T);
@@ -247,6 +283,8 @@ int main(int argc, char ** argv) {
 
     // ---------------- 5) engine 端到端 (AR + v2 解码) + benchmark ----------------
     if (!models.empty()) {
+        delete s2;  // 释放对拍模型和工作区，后面由 engine 自己加载 S2
+        s2 = nullptr;
         gsv_engine_cfg ec;
         ec.model_dir = models;
         ec.n_threads = threads;
@@ -254,6 +292,7 @@ int main(int argc, char ** argv) {
         ec.version = "v2";
         ec.s2_file = s2_path;
         ec.ar_file = ec_ar_file;
+        ec.bert_file = bert_file;
         ec.v2_noise_scale = (float) noise;
         gsv_engine * eng = gsv_engine::load(ec);
         if (!eng) { printf("engine load failed\n"); delete s2; return 1; }
@@ -267,6 +306,31 @@ int main(int argc, char ** argv) {
         read_i32(dir + "prompt_phones.i32", prompt_phones);
         read_f32(dir + "prompt_bert.f32", prompt_bert);
         read_f32(dir + "bert.f32", bert);
+        double bert_ms = 0;
+        if (!bert_file.empty()) {
+            for (bool prompt : {true, false}) {
+                const std::string prefix = dir + (prompt ? "prompt_" : "");
+                std::vector<int32_t> ids, reps;
+                std::vector<float> feat;
+                if (!read_i32(prefix + "bert_ids.i32", ids) || !read_i32(prefix + "word2ph.i32", reps)) {
+                    fprintf(stderr, "missing BERT fixture: %s\n", prefix.c_str());
+                    delete eng; return 1;
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!eng->bert_feature(ids, reps, feat) ||
+                    feat.size() != 1024 * (prompt ? prompt_phones : phones).size()) {
+                    fprintf(stderr, "BERT inference or alignment failed\n");
+                    delete eng; return 1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                printf("  BERT %s: %zu ids %.1f ms\n", prompt ? "prompt" : "target", ids.size(), ms);
+                if (!prompt) bert_ms = ms;
+                auto & ref = prompt ? prompt_bert : bert;
+                if (feat.size() == ref.size()) cmp("bert", feat, ref);
+                ref.swap(feat);
+            }
+        }
 
         if (!ref_wav.empty()) {
             std::vector<int32_t> rc;
@@ -291,7 +355,7 @@ int main(int argc, char ** argv) {
             ge_engine = ge;
         }
 
-        if (ge_engine.size() == 512 && !prompt_codes.empty() && !prompt_phones.empty() && have_phones) {
+        if (ge_engine.size() == gin && !prompt_codes.empty() && !prompt_phones.empty() && have_phones) {
             std::vector<int32_t> sem;
             const bool use_bert = bert.size() == (size_t) 1024 * phones.size();
             double ar_ms = 0;
@@ -324,11 +388,10 @@ int main(int argc, char ** argv) {
                         std::chrono::steady_clock::now() - t0).count();
             }
             syn_ms /= (double) bench;
-            double e_ms = 0, f_ms = 0, d_ms = 0;
-            s2->last_stage_ms(e_ms, f_ms, d_ms);
             const double dur = (double) wav.size() / (double) eng->sample_rate();
-            printf("  v2 synthesize: %d 次, wav=%zu (%.2fs) %.1f ms/次 (enc_p %.1f + flow %.1f + dec %.1f)\n",
-                   bench, wav.size(), dur, syn_ms, e_ms, f_ms, d_ms);
+            printf("  v2 synthesize: %d 次, wav=%zu (%.2fs) %.1f ms/次\n", bench, wav.size(), dur, syn_ms);
+            if (!bert_file.empty())
+                printf("[ONLINE] RTF(target BERT+AR+synth)=%.3f\n", (bert_ms + ar_ms + syn_ms) / 1000.0 / dur);
             printf("\n[RESULT] duration=%.2fs AR=%.1fms synth=%.1fms total=%.1fms "
                    "RTF(AR+synth)=%.3f RTF(synth)=%.3f\n",
                    dur, ar_ms, syn_ms, ar_ms + syn_ms, (ar_ms + syn_ms) / 1000.0 / dur,

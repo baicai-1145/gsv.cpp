@@ -28,6 +28,7 @@ struct gsv_ar_cfg {
 struct gsv_ar_result {
     std::vector<std::vector<int32_t>> tokens;   // 每序列: prompt + 生成 (不含触发停止的最后一个 token)
     std::vector<int> lens;                      // 每序列生成 token 数 (与 torch 的 idx_list 同义)
+    std::vector<int> skipped_phones;            // 可选，疑似跳过的音素数。无可靠证据时为 0
 };
 
 class gsv_ar {
@@ -52,7 +53,8 @@ public:
                            int early_stop_num = -1,
                            int max_steps = 1500,
                            const std::vector<int32_t> * oracle_tokens = nullptr,
-                           const std::vector<uint64_t> * seeds = nullptr);
+                           const std::vector<uint64_t> * seeds = nullptr,
+                           int prompt_phones = -1); // >=0 时估计目标文本覆盖度
 
     // 测试/诊断: 首步 last-token logits (b 行 × vocab)
     void first_logits(const std::vector<gsv_ar_request> & reqs, std::vector<float> & logits_out);

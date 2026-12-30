@@ -48,12 +48,17 @@ public:
 
     // ---- 参考音频三链 (repo TTS.py::set_ref_audio) ----
     //   (a) 16k + 0.3s 零尾 -> HuBERT -> ssl_proj -> RVQ -> prompt_codes [T]
-    //   (b) 32k + maxx 归一化 -> spectrogram_torch(2048/640) -> [:, :704] -> ref_enc -> ge [512]
+    //   (b) 32k + maxx 归一化 -> spectrogram_torch(2048/640) -> [:, :704] -> ref_enc -> ge
+    //   v2Pro 系列还从 <wav_path>.sv.f32 读取 ERes2NetV2 声纹，ge 为 1024 维。
     //   (c) 32k -> mel_fn_v4 -> norm_spec -> mel2 [100, Tm] (torch 布局 idx = m*Tm + t)
     bool prep_reference(const std::string & wav_path,
                         std::vector<int32_t> & prompt_codes,
                         std::vector<float> & ge,
                         std::vector<float> & mel2, int & mel2_T);
+
+    // For single-reference jobs. Previously returned features remain usable,
+    // but new prep_reference calls require a fresh engine after this point.
+    void release_reference_models();
 
     // ---- BERT 特征 (repo TextPreprocessor.get_bert_feature) ----
     //   ids -> gsv_bert::encode_feat (hidden_states[-3], 去 CLS/SEP) -> [1024, L-2]
@@ -89,7 +94,8 @@ public:
                            int max_steps, int early_stop, uint64_t seed,
                            std::vector<std::vector<int32_t>> & sems,
                            const std::vector<uint64_t> * seeds = nullptr,
-                           const gsv_sampler_cfg * sampler = nullptr);
+                           const gsv_sampler_cfg * sampler = nullptr,
+                           std::vector<int> * skipped_phones = nullptr); // 可选 CPU Q8 对齐诊断，0 表示无跳读证据
 
     // ---- 主链 (repo decode_encp + synthesize_v5_mel + vocoder) ----
     //   prompt_codes + **prompt_phones** -> 参考侧 fea_ref   (repo: decode_encp(prompt_sem,
@@ -137,6 +143,7 @@ public:
     int  ar_vocab() const;
     // "v5" 或 "v2"/"v2pro"/"v2proplus"（决定 synthesize 走 DiT+vocoder 还是 VITS 解码）
     const std::string & version() const;
+    bool needs_speaker_embedding() const;
     // 当前生效的参考音频 HuBERT 前端: "hubert" (教师) / "distilled" (蒸馏)
     const std::string & hubert_frontend() const;
     // v2 家族: 采样率 / 上采样倍数 / 编解码帧率（v5 返回 32k/1/50 之外的值没有意义）

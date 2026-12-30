@@ -84,6 +84,8 @@
 //   结论见 docs/ 或任务报告：dec 是 645k MAC/输出采样（20.6 GMAC/s 音频），
 //   fp32 在 4 核 Zen2 上的地板就是 0.162 RTF，别再往 0.10 上追；剩下的差距只能靠 int8。
 #include "gsv_v2sovits.h"
+#include "gsv_v2_cpu.h"
+#include "gsv_v2_tail.h"
 
 #include "gsv_device.h"
 #include "gsv_encp.h"
@@ -97,6 +99,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -124,7 +127,7 @@ static int64_t v2_ceil_div(int64_t a, int64_t b) {    // b > 0
 static ggml_tensor * v2_conv(ggml_context * c, ggml_tensor * w, ggml_tensor * x,
                              ggml_tensor * bias, ggml_tensor * res,
                              int pad, int dil, float slope, float in_scale, float in_slope,
-                             const char * name) {
+                             const char * name, bool allow_mixed = false) {
     if (w->ne[1] != x->ne[1]) {
         fprintf(stderr, "[gsv_v2] conv %s: w ne=[%ld,%ld,%ld] x ne=[%ld,%ld]\n",
                 name, (long) w->ne[0], (long) w->ne[1], (long) w->ne[2],
@@ -132,8 +135,66 @@ static ggml_tensor * v2_conv(ggml_context * c, ggml_tensor * w, ggml_tensor * x,
         abort();
     }
     ggml_tensor * t = ggml_conv_direct_1d_fused(c, w, x, bias, res, pad, dil, slope, in_scale, in_slope);
+#ifdef GGML_CONV_DIRECT_1D_MIXED
+    if (allow_mixed) ggml_conv_direct_1d_set_mixed(t);
+#else
+    (void) allow_mixed;
+#endif
     ggml_set_name(t, name);
     return t;
+}
+
+#ifdef GSV_V2_AVX512
+static bool v2_vector_ops(ggml_backend_t backend) {
+    const char * opt = getenv("GSV_V2_CPU");
+    return opt && strcmp(opt, "1") == 0 && ggml_backend_is_cpu(backend) && gsv_v2_cpu::available();
+}
+
+static void v2_flow_in(ggml_tensor * out, int ith, int nth, void *) {
+    gsv_v2_cpu::flow_in((const float *)out->src[0]->data, (const float *)out->src[1]->data,
+                        (const float *)out->src[2]->data, (float *)out->data, (int)out->ne[0], ith, nth);
+}
+
+static void v2_gate(ggml_tensor * out, int ith, int nth, void *) {
+    gsv_v2_cpu::gate((const float *)out->src[0]->data, (const float *)out->src[1]->data,
+                     (float *)out->data, (int)out->ne[0], (int)out->ne[1], ith, nth);
+}
+
+static void v2_post(ggml_tensor * out, int ith, int nth, void *) {
+    const auto * x = out->src[0];
+    const auto * b = out->src[2];
+    gsv_v2_cpu::post((const float *)x->data, (const float *)out->src[1]->data,
+                     b ? *(const float *)b->data : 0.f, (float *)out->data,
+                     (int)x->ne[0], (int)x->ne[1], ith, nth);
+}
+#endif
+
+// Phase groups have different strides and may start at a nonzero offset.
+// Read each valid slice directly and interleave into the final layout
+// in one pass, without allocating cropped, concatenated and permuted copies.
+template<int S>
+static void v2_interleave(ggml_tensor * dst, int ith, int nth, void *) {
+    const int64_t width = dst->ne[0] / S, channels = dst->ne[1];
+    const float * rows[S];
+    int64_t pitch[S];
+    for (int p = 0, j = 0; p < S; ++j) {
+        GGML_ASSERT(j < GGML_MAX_SRC && dst->src[j]);
+        const auto * src = dst->src[j];
+        GGML_ASSERT(src->ne[0] >= width && src->ne[1] % channels == 0);
+        for (int64_t o = 0; o < src->ne[1]; o += channels, ++p) {
+            GGML_ASSERT(p < S);
+            pitch[p] = src->nb[1] / sizeof(float);
+            rows[p] = (const float *)src->data + o*pitch[p];
+        }
+    }
+    for (int64_t c = ith; c < channels; c += nth) {
+        float * y = (float *)dst->data + c*width*S;
+        const float * x[S];
+        for (int p = 0; p < S; ++p) x[p] = rows[p] + c*pitch[p];
+        for (int64_t t = 0; t < width; ++t) {
+            for (int p = 0; p < S; ++p) y[t*S+p] = x[p][t];
+        }
+    }
 }
 
 // 一个待折叠/拷贝的张量
@@ -206,9 +267,14 @@ static void v2_node_cost(ggml_tensor * n, int64_t & K, int64_t & IC, int64_t & O
     switch (n->op) {
         case GGML_OP_CONV_DIRECT_1D: {
             const ggml_tensor * w = n->src[0];
-            const ggml_tensor * x = n->src[1];
             K  = w->ne[0]; IC = w->ne[1]; OC = w->ne[2];
-            OL = x->ne[0];
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+            if (w->type == GGML_TYPE_I32) {
+                K = n->op_params[9];
+                OC = IC = n->src[1]->ne[1];
+            }
+#endif
+            OL = n->ne[0];
             const int64_t OCe = (OC + 15) / 16 * 16;
             macs     = (double) OL * OC  * IC * K;
             macs_raw = (double) OL * OCe * IC * K;
@@ -284,6 +350,9 @@ static void v2_profile_graph(ggml_backend_t backend, v2_graph & gr, const char *
 }
 
 struct gsv_v2sovits::impl {
+    std::unique_ptr<gsv_v2_tail::network> tail;
+    bool tail_checked = false;
+    enum class decoder { original, probe, compare, shared, first_stage };
     ggml_backend_t backend = nullptr;
     gguf_context * gf = nullptr;
     ggml_context * wctx = nullptr;            // gguf 元数据（no_alloc，只用来查形状/偏移）
@@ -293,6 +362,20 @@ struct gsv_v2sovits::impl {
     ggml_context * fctx = nullptr;            // 折叠后的 F32 权重
     ggml_backend_buffer_t fbuf = nullptr;
     std::map<std::string, ggml_tensor *> w;
+#ifdef GGML_CPU_CONV_DIRECT_1D_CACHE
+    std::map<ggml_tensor *, ggml_tensor *> filters;
+#ifdef GGML_CPU_CONV_DIRECT_1D_TILES
+    std::map<ggml_tensor *, ggml_tensor *> tile_filters;
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+    // Packed branches consume only the transformed filter. Keep a descriptor
+    // so a short or unsupported input can still request the original.
+    ggml_context * shapes = nullptr;
+    std::map<ggml_tensor *, const v2_item *> deferred;
+    std::vector<ggml_backend_buffer_t> dense_buffers;
+    bool materialize(ggml_tensor * t);
+#endif
+#endif
+#endif
     std::vector<v2_item> items;
 
     gsv_encp * encp = nullptr;
@@ -305,6 +388,10 @@ struct gsv_v2sovits::impl {
     std::string ver = "v2";
     int sr = 32000;
     int gin = 512;
+    int dec_channels = 512;
+    bool use_sv = false;
+    bool low_ram = false;
+    std::vector<float> ge_w, ge_b;
     int hidden = 192;                         // inter_channels
     int ssl_dim = 768;
     int cb_size = 1024;
@@ -316,7 +403,9 @@ struct gsv_v2sovits::impl {
     int n_wntaps = 4;
     int ssl_k = 2, ssl_stride = 2, ssl_pad = 0;
     std::vector<int> ups, ups_k;
-    std::vector<int> res_k, res_dil;
+    std::vector<int> res_dil;
+    int dec_halo = 0;
+    int transform_halo = 0, after_first_halo = 0;
     int up_total = 1;
 
     int n_threads = 0;
@@ -333,6 +422,10 @@ struct gsv_v2sovits::impl {
         gvq.release(); gflow.release(); gdec.release();
         if (fp) fclose(fp);
         delete encp;
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+        for (auto * buffer : dense_buffers) ggml_backend_buffer_free(buffer);
+        if (shapes) ggml_free(shapes);
+#endif
         if (fbuf) ggml_backend_buffer_free(fbuf);
         if (fctx) ggml_free(fctx);
         if (wctx) ggml_free(wctx);
@@ -353,12 +446,15 @@ struct gsv_v2sovits::impl {
     // ---- 折叠 ----
     void plan_weights();
     void create_folded();
+    std::vector<float> fold_conv(const v2_item & it);
     void fill_folded();
 
     // ---- 图 ----
     void build_vq(int T);
     void build_flow(int T);
-    void build_dec(int T);
+    bool build_dec(int T, decoder mode, bool after_first = false);
+    void load_tail(const char * path);
+    void check_tail(const float * z, int T, const float * ge);
 
     ggml_tensor * bias_of(const std::string & wname) const {
         const std::string b = wname.substr(0, wname.size() - 7) + ".bias";
@@ -375,14 +471,16 @@ std::vector<float> gsv_v2sovits::impl::read_f32(const char * name) {
     if (!t) return {};
     const int64_t n = ggml_nelements(t);
     const size_t nbytes = ggml_nbytes(t);
-    std::vector<char> raw(nbytes);
+    std::vector<float> out((size_t) n);
+    std::vector<char> raw;
+    if (t->type != GGML_TYPE_F32) raw.resize(nbytes);
+    void * dst = raw.empty() ? (void *) out.data() : (void *) raw.data();
     if (fseek(fp, (long) (data_off + gguf_get_tensor_offset(gf, ti)), SEEK_SET) != 0 ||
-        fread(raw.data(), 1, nbytes, fp) != nbytes) {
+        fread(dst, 1, nbytes, fp) != nbytes) {
         fprintf(stderr, "[gsv_v2] read %s failed\n", name);
         return {};
     }
-    std::vector<float> out((size_t) n);
-    v2_to_f32(raw.data(), out.data(), n, t->type);
+    if (!raw.empty()) v2_to_f32(raw.data(), out.data(), n, t->type);
     return out;
 }
 
@@ -525,11 +623,36 @@ void gsv_v2sovits::impl::plan_weights() {
 }
 
 void gsv_v2sovits::impl::create_folded() {
-    ggml_init_params ip = { ggml_tensor_overhead() * (items.size() + 64), nullptr, /*no_alloc*/ true };
+    size_t slots = items.size() + 64;
+#ifdef GGML_CPU_CONV_DIRECT_1D_CACHE
+    const char * mode = ggml_backend_is_cpu(backend) ? getenv("GSV_V2_FILTERS") : nullptr;
+    const bool fast = mode && strcmp(mode,"q8-fast") == 0;
+    const bool q8 = fast || (mode && strcmp(mode,"q8") == 0);
+    const bool mixed = mode && strcmp(mode,"mixed") == 0;
+    const bool bf16 = mode && strcmp(mode,"bf16") == 0;
+    if (q8 || mixed || bf16) slots += items.size();
+#endif
+    ggml_init_params ip = { ggml_tensor_overhead() * slots, nullptr, /*no_alloc*/ true };
     fctx = ggml_init(ip);
     if (!fctx) { fprintf(stderr, "[gsv_v2] fold ctx init failed\n"); abort(); }
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+    if (q8 || mixed) shapes = ggml_init(ip);
+#endif
     for (const v2_item & it : items) {
         ggml_tensor * t = nullptr;
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+        if (shapes && it.kind == 1 && it.dst.find("dec.resblocks.") == 0 &&
+            it.IC >= (fast ? 32 : 64) && (q8 || it.IC <= 192)) {
+            t = ggml_new_tensor_3d(shapes, GGML_TYPE_F32, it.K, it.IC, it.OC);
+            if (auto * tiles = ggml_cpu_conv_direct_1d_tile_cache(fctx,t)) {
+                ggml_set_name(t, it.dst.c_str());
+                w[it.dst] = t;
+                tile_filters[t] = tiles;
+                deferred[t] = &it;
+                continue;
+            }
+        }
+#endif
         switch (it.kind) {
             case 0: t = ggml_new_tensor_3d(fctx, GGML_TYPE_F32, it.K, it.IC, it.OC); break;
             case 1: t = ggml_new_tensor_3d(fctx, GGML_TYPE_F32, it.K, it.IC, it.OC); break;
@@ -542,23 +665,77 @@ void gsv_v2sovits::impl::create_folded() {
         }
         ggml_set_name(t, it.dst.c_str());
         w[it.dst] = t;
+#ifdef GGML_CPU_CONV_DIRECT_1D_CACHE
+        // Only constant residual filters can share their transformed weights
+        // between decoder windows. Keep the originals for short inputs.
+        if (it.kind == 1 && it.dst.find("dec.resblocks.") == 0 && it.IC >= (fast ? 32 : 64) &&
+                (q8 || mixed || (bf16 && it.IC >= 256))) {
+            bool quantize = q8 || (mixed && it.IC <= 192);
+#if defined(GGML_CPU_CONV_DIRECT_1D_TILES) && GGML_CPU_CONV_DIRECT_1D_TILES < 3
+            if (quantize) {
+                if (auto * tiles = ggml_cpu_conv_direct_1d_tile_cache(fctx,t)) {
+                    tile_filters[t] = tiles;
+                    continue;
+                }
+            }
+#endif
+            auto * cache = ggml_cpu_conv_direct_1d_cache(fctx,t,quantize);
+            if (cache) filters[t] = cache;
+        }
+#endif
     }
-    {   // torch.flip(x,[1]) 用 1x1 置换卷积实现：W[0, ic, oc] = δ(ic+oc, C-1)
-        ggml_tensor * t = ggml_new_tensor_3d(fctx, GGML_TYPE_F32, 1, hidden, hidden);
-        ggml_set_name(t, "flow.flip.weight");
-        w["flow.flip.weight"] = t;
+    {   // Time is contiguous. A channel flip is a row gather, even for mixed precision conv.
+        ggml_tensor * t = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, hidden);
+        ggml_set_name(t, "flow.flip.rows");
+        w["flow.flip.rows"] = t;
     }
     fbuf = ggml_backend_alloc_ctx_tensors(fctx, backend);
     if (!fbuf) { fprintf(stderr, "[gsv_v2] fold buffer alloc failed\n"); abort(); }
 }
 
+std::vector<float> gsv_v2sovits::impl::fold_conv(const v2_item & it) {
+    // ggml [K, IC, OC] has the same contiguous rows as PyTorch [OC, IC, K].
+    auto v = read_f32(it.w.c_str());
+    const auto g = read_f32(it.g.c_str());
+    const size_t row = size_t(it.K) * it.IC;
+    if (v.size() != row * it.OC || g.size() != size_t(it.OC)) {
+        fprintf(stderr, "[gsv_v2] fold %s failed\n", it.dst.c_str());
+        abort();
+    }
+    for (int o = 0; o < it.OC; ++o) {
+        float * p = v.data() + row*o;
+        double acc = 0.0;
+        for (size_t j = 0; j < row; ++j) acc += double(p[j])*p[j];
+        const float norm = (float)std::sqrt(acc);
+        const float scale = g[o] / (norm > 1e-12f ? norm : 1e-12f);
+        for (size_t j = 0; j < row; ++j) p[j] *= scale;
+    }
+    return v;
+}
+
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+bool gsv_v2sovits::impl::materialize(ggml_tensor * t) {
+    const auto it = deferred.find(t);
+    if (it == deferred.end()) return false;
+    auto * buffer = ggml_backend_alloc_buffer(backend, ggml_nbytes(t));
+    if (!buffer) return false;
+    if (ggml_backend_tensor_alloc(buffer,t,ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS) {
+        ggml_backend_buffer_free(buffer);
+        return false;
+    }
+    dense_buffers.push_back(buffer);
+    const auto data = fold_conv(*it->second);
+    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    return true;
+}
+#endif
+
 void gsv_v2sovits::impl::fill_folded() {
     std::vector<float> v, g;
     {
-        ggml_tensor * t = w["flow.flip.weight"];
-        std::vector<float> pv((size_t) hidden * hidden, 0.0f);
-        for (int ic = 0; ic < hidden; ic++) pv[(size_t) (hidden - 1 - ic) + (size_t) ic * hidden] = 1.0f;
-        ggml_backend_tensor_set(t, pv.data(), 0, pv.size() * 4);
+        std::vector<int32_t> rows(hidden);
+        for (int ic = 0; ic < hidden; ic++) rows[ic] = hidden - 1 - ic;
+        ggml_backend_tensor_set(w["flow.flip.rows"], rows.data(), 0, rows.size() * sizeof(int32_t));
     }
     for (const v2_item & it : items) {
         ggml_tensor * dst = w[it.dst];
@@ -584,35 +761,19 @@ void gsv_v2sovits::impl::fill_folded() {
                 cb_sq[(size_t) k] = (float) acc;
             }
         } else if (it.kind == 1) {
-            // v 的 ggml ne 就是 [K, IC, OC] → flat = k + ic*K + oc*K*IC（与 torch [OC,IC,K]
-            // 行主完全相同）; g 的 ne 是 [1,1,OC]
-            v = read_f32(it.w.c_str());
-            g = read_f32(it.g.c_str());
-            if (v.empty() || g.size() != (size_t) it.OC) {
-                fprintf(stderr, "[gsv_v2] fold %s failed\n", it.dst.c_str()); abort();
+            auto data = fold_conv(it);
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+            if (!dst->data) {
+                auto packed = tile_filters.find(dst);
+                if (packed != tile_filters.end() &&
+                    ggml_cpu_conv_direct_1d_pack_tiles(packed->second,dst,data.data(),data.size()))
+                    continue;
+                tile_filters.erase(dst);
+                if (!materialize(dst)) abort();
+                continue;
             }
-            std::vector<float> norm((size_t) it.OC, 0.0f);
-            for (int o = 0; o < it.OC; o++) {
-                double acc = 0.0;
-                for (int ic = 0; ic < it.IC; ic++)
-                    for (int k = 0; k < it.K; k++) {
-                        // flat(k + ic*K + oc*K*IC) == torch [OC,IC,K] 的行主序
-                        const double x = v[(size_t) k + (size_t) ic * it.K + (size_t) o * it.K * it.IC];
-                        acc += x * x;
-                    }
-                norm[(size_t) o] = (float) std::sqrt(acc);
-            }
-            std::vector<float> out((size_t) it.K * it.IC * it.OC, 0.0f);
-            for (int o = 0; o < it.OC; o++) {
-                const float scale = g[(size_t) o] / (norm[(size_t) o] > 1e-12f ? norm[(size_t) o] : 1e-12f);
-                for (int ic = 0; ic < it.IC; ic++)
-                    for (int k = 0; k < it.K; k++) {
-                        const float x = v[(size_t) k + (size_t) ic * it.K + (size_t) o * it.K * it.IC];
-                        // dst [K,IC,OC]: flat k + ic*K + o*K*IC（与源同一顺序）
-                        out[(size_t) k + (size_t) ic * it.K + (size_t) o * it.K * it.IC] = x * scale;
-                    }
-            }
-            ggml_backend_tensor_set(dst, out.data(), 0, out.size() * 4);
+#endif
+            ggml_backend_tensor_set(dst, data.data(), 0, data.size()*sizeof(float));
         } else if (it.kind == 2) {
             // v 的 ggml ne 是 [K, OC, IC] → flat = k + oc*K + ic*OC*K（== torch [IC,OC,K] 行主）;
             // g 的 ne 是 [1,1,IC]（dim0 = in，逐输入通道归一）
@@ -668,16 +829,21 @@ void gsv_v2sovits::impl::fill_folded() {
             ggml_backend_tensor_set(dst, b.data(), 0, b.size() * 4);
         }
     }
+#ifdef GGML_CPU_CONV_DIRECT_1D_CACHE
+    auto pack = [](auto & table) {
+        for (auto it = table.begin(); it != table.end();) {
+            if (!ggml_cpu_conv_direct_1d_pack(it->second,it->first)) it = table.erase(it);
+            else ++it;
+        }
+    };
+    pack(filters);
+#if defined(GGML_CPU_CONV_DIRECT_1D_TILES) && GGML_CPU_CONV_DIRECT_1D_TILES < 3
+    pack(tile_filters);
+#endif
+#endif
 }
 
 // ------------------------------------------------------------------ flow 图
-// torch.flip(x, [1])：整条通道轴反序。用 1x1 置换卷积实现（out[t,oc] = x[t, C-1-oc]）
-static ggml_tensor * v2_flip_channels(ggml_context * c, ggml_tensor * x,
-                                      ggml_tensor * perm, int T, int C) {
-    (void) T; (void) C;
-    return v2_conv(c, perm, x, nullptr, nullptr, 0, 1, 0.0f, 1.0f, 0.0f, "flip");
-}
-
 void gsv_v2sovits::impl::build_flow(int T) {
     gflow.release();
     ggml_init_params ip = { ggml_tensor_overhead() * 8192, nullptr, true };
@@ -697,10 +863,10 @@ void gsv_v2sovits::impl::build_flow(int T) {
     char wn[192];
     for (int li = n_flow - 1; li >= 0; li--) {
         const std::string base = "flow.flows." + std::to_string(li * 2) + ".enc";
-        x = v2_flip_channels(c, x, need("flow.flip.weight"), T, C);   // Flip 层（reverse 序）
+        x = ggml_get_rows(c, x, need("flow.flip.rows"));
         // ---- ResidualCouplingLayer (mean_only) ----
-        ggml_tensor * x0 = ggml_cont(c, ggml_view_2d(c, x, T, HC, x->nb[1], 0));
-        ggml_tensor * x1 = ggml_cont(c, ggml_view_2d(c, x, T, HC, x->nb[1], (size_t) HC * x->nb[1]));
+        ggml_tensor * x0 = ggml_view_2d(c, x, T, HC, x->nb[1], 0);
+        ggml_tensor * x1 = ggml_view_2d(c, x, T, HC, x->nb[1], (size_t) HC * x->nb[1]);
         snprintf(wn, sizeof(wn), "flow.flows.%d.pre.weight", li * 2);
         char fn[64];
         snprintf(fn, sizeof(fn), "flow%d.pre", li);
@@ -718,15 +884,40 @@ void gsv_v2sovits::impl::build_flow(int T) {
             const std::string inb = base + ".in_layers." + std::to_string(i);
             const std::string rsb = base + ".res_skip_layers." + std::to_string(i);
             snprintf(fn, sizeof(fn), "flow%d.in%d", li, i);
-            ggml_tensor * xin = v2_conv(c, need((inb + ".weight").c_str()), hx,
-                                        need((inb + ".bias").c_str()), nullptr,
-                                        flow_k / 2, 1, 0.0f, 1.0f, 0.0f, fn);            // [T,384]
+            ggml_tensor * iw = need((inb + ".weight").c_str());
+            ggml_tensor * ib = need((inb + ".bias").c_str());
+            ggml_tensor * xin;
+#ifdef GSV_V2_AVX512
+            if (T >= 192 && T <= 2097152 && flow_hid == 192 && flow_k == 5 && v2_vector_ops(backend) &&
+                hx->type == GGML_TYPE_F32 && iw->type == GGML_TYPE_F32 && ib->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(hx) && ggml_is_contiguous(iw) && ggml_is_contiguous(ib) &&
+                hx->ne[0] == T && hx->ne[1] == 192 && iw->ne[0] == 5 && iw->ne[1] == 192 &&
+                iw->ne[2] == 384 && ggml_nelements(ib) == 384) {
+                ggml_tensor * args[] = {hx, iw, ib};
+                xin = ggml_custom_4d(c, GGML_TYPE_F32, T, 384, 1, 1, args, 3,
+                                     v2_flow_in, GGML_N_TASKS_MAX, nullptr);
+                ggml_set_name(xin, fn);
+            } else
+#endif
+            {
+                xin = v2_conv(c, iw, hx, ib, nullptr, flow_k / 2, 1, 0.0f, 1.0f, 0.0f, fn);
+            }
             ggml_tensor * gl = ggml_reshape_2d(c, ggml_view_1d(c, gc, 2 * flow_hid,
                                                                (size_t) i * 2 * flow_hid * 4), 1, 2 * flow_hid);
-            xin = ggml_add(c, xin, gl);
-            ggml_tensor * a = ggml_cont(c, ggml_view_2d(c, xin, T, flow_hid, xin->nb[1], 0));
-            ggml_tensor * b = ggml_cont(c, ggml_view_2d(c, xin, T, flow_hid, xin->nb[1], (size_t) flow_hid * xin->nb[1]));
-            ggml_tensor * acts = ggml_mul(c, ggml_tanh(c, a), ggml_sigmoid(c, b));
+            ggml_tensor * acts;
+#ifdef GSV_V2_AVX512
+            if (v2_vector_ops(backend) && ggml_is_contiguous(xin) && ggml_is_contiguous(gl)) {
+                ggml_tensor * args[] = {xin, gl};
+                acts = ggml_custom_4d(c, GGML_TYPE_F32, T, flow_hid, 1, 1, args, 2,
+                                      v2_gate, GGML_N_TASKS_MAX, nullptr);
+            } else
+#endif
+            {
+                xin = ggml_add(c, xin, gl);
+                ggml_tensor * a = ggml_cont(c, ggml_view_2d(c, xin, T, flow_hid, xin->nb[1], 0));
+                ggml_tensor * b = ggml_cont(c, ggml_view_2d(c, xin, T, flow_hid, xin->nb[1], (size_t) flow_hid * xin->nb[1]));
+                acts = ggml_mul(c, ggml_tanh(c, a), ggml_sigmoid(c, b));
+            }
             snprintf(fn, sizeof(fn), "flow%d.rs%d", li, i);
             ggml_tensor * rs = v2_conv(c, need((rsb + ".weight").c_str()), acts,
                                        need((rsb + ".bias").c_str()), nullptr,
@@ -761,35 +952,39 @@ void gsv_v2sovits::impl::build_flow(int T) {
 }
 
 // ------------------------------------------------------------------ dec 图
-void gsv_v2sovits::impl::build_dec(int T) {
+bool gsv_v2sovits::impl::build_dec(int T, decoder mode, bool after_first) {
     gdec.release();
+    const bool probe = mode == decoder::probe;
+    const bool shared = mode == decoder::shared;
+    ggml_tensor * learned = nullptr;
     ggml_init_params ip = { ggml_tensor_overhead() * 32768, nullptr, true };
     gdec.ctx = ggml_init(ip);
     ggml_context * c = gdec.ctx;
     gdec.T = T;
+    gdec.g = ggml_new_graph_custom(c, 65536, false);
 
-    ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, T, hidden);
-    ggml_set_input(x);
-    gdec.in = x;
-    ggml_tensor * ge = ggml_new_tensor_1d(c, GGML_TYPE_F32, gin);
-    ggml_set_input(ge);
-    gdec.ge = ge;
-
-    // conv_pre (k=7 pad=3) + LeakyReLU(0.1) 融合在 epilogue
-    // 参考: conv_pre → +cond → leaky_relu → ups[0]，所以 leaky 不能放在 conv_pre 的 epilogue
-    ggml_tensor * h = v2_conv(c, need("dec.conv_pre.weight"), x,
-                              bias_of("dec.conv_pre.weight"), nullptr, 3, 1, 0.0f, 1.0f, 0.0f,
-                              "conv_pre");
-    // + cond(ge)（1x1 conv；与时间无关 → 只算一个 [1,512] 向量广播）
-    {
-        ggml_tensor * gc = ggml_mul_mat(c, ggml_reshape_2d(c, need("dec.cond.weight"), gin, 512),
-                                        ggml_reshape_2d(c, ge, gin, 1));               // [512,1]
-        gc = ggml_add(c, gc, ggml_reshape_2d(c, need("dec.cond.bias"), 512, 1));
-        h = ggml_add(c, h, ggml_reshape_2d(c, gc, 1, 512));
+    ggml_tensor * h;
+    if (after_first) {
+        h = ggml_new_tensor_2d(c, GGML_TYPE_F32, T*ups[0], dec_channels/2);
+        ggml_set_input(h);
+        gdec.in = h;
+    } else {
+        gdec.in = ggml_new_tensor_2d(c, GGML_TYPE_F32, T, hidden);
+        gdec.ge = ggml_new_tensor_1d(c, GGML_TYPE_F32, gin);
+        ggml_set_input(gdec.in);
+        ggml_set_input(gdec.ge);
+        // The activation belongs after the conditioning term, in ups[0].
+        h = v2_conv(c, need("dec.conv_pre.weight"), gdec.in, bias_of("dec.conv_pre.weight"),
+                    nullptr, 3, 1, 0.0f, 1.0f, 0.0f, "conv_pre");
+        ggml_tensor * gc = ggml_mul_mat(c, ggml_reshape_2d(c, need("dec.cond.weight"), gin, dec_channels),
+                                        ggml_reshape_2d(c, gdec.ge, gin, 1));
+        gc = ggml_add(c, gc, ggml_reshape_2d(c, need("dec.cond.bias"), dec_channels, 1));
+        h = ggml_add(c, h, ggml_reshape_2d(c, gc, 1, dec_channels));
     }
     const float mean_scale = 1.0f / (float) n_res;
     char wn[192];
-    for (int i = 0; i < n_stage; i++) {
+    const int stages = mode == decoder::first_stage ? 1 : n_stage;
+    for (int i = after_first ? 1 : 0; i < stages; i++) {
         const int st = ups[(size_t) i];
         // ---- 子像素上采样：ConvTranspose1d(K, stride) == 相位分组 conv + 相位交织 ----
         // 每个相位组的 K=M=dhi-dlo+1 个 tap 全部命中（旧实现取并集区间，白算 1.25~2x）。
@@ -802,69 +997,235 @@ void gsv_v2sovits::impl::build_dec(int T) {
         const float in_slope = 0.1f;      // 每级 ups 前都有 F.leaky_relu(x, 0.1)
         const int64_t Tin = h->ne[0];
         ggml_tensor * xin = h;
-        if (dmax > 0)
+        // Keep short phases on the same padding and reduction path. Shifting
+        // the scalar tail by one sample changes where the FP32 bias is added.
+        const bool merge = low_ram && Tin >= 192 && ggml_backend_is_cpu(backend) && gs.size() <= GGML_MAX_SRC &&
+                           (st == 2 || st == 8 || st == 10);
+        if (!merge && dmax > 0)
             xin = ggml_pad(c, h, dmax, 0, 0, 0);        // 尾部补 dmax 行零（dim0）
         char nm[64];
         ggml_tensor * ycat = nullptr;
+        ggml_tensor * groups[GGML_MAX_SRC];
         for (size_t gi = 0; gi < gs.size(); gi++) {
             snprintf(nm, sizeof(nm), "ups.%d.g%zu", i, gi);
+            // The unpadded input with symmetric padding dhi gives Tin+dhi+dlo
+            // outputs. Increase padding by the shortfall, then drop that many
+            // leading outputs. This avoids copying the input to append zeros.
+            const int skip = merge ? std::max(0, -gs[gi].dlo - gs[gi].dhi) : 0;
             ggml_tensor * y = v2_conv(c, need(gs[gi].wname.c_str()), xin,
                                       need(gs[gi].bname.c_str()), nullptr,
-                                      gs[gi].dhi, 1, 0.0f, in_scale, in_slope, nm);
+                                      gs[gi].dhi + skip, 1, 0.0f, in_scale, in_slope, nm, i+1 < n_stage);
             const int64_t OL = y->ne[0];
-            if (OL < Tin) {
+            if (OL < Tin + skip) {
                 fprintf(stderr, "[gsv_v2] up%d g%zu: OL %ld < T %ld (dmax=%d)\n",
                         i, gi, (long) OL, (long) Tin, dmax);
                 abort();
             }
+            if (merge) {
+                groups[gi] = skip ? ggml_view_2d(c, y, Tin, y->ne[1], y->nb[1], skip * sizeof(float)) : y;
+                continue;
+            }
             if (OL != Tin) y = ggml_cont(c, ggml_view_2d(c, y, Tin, y->ne[1], y->nb[1], 0));
             ycat = ycat ? ggml_concat(c, ycat, y, 1) : y;
         }
-        ggml_tensor * y3 = ggml_reshape_3d(c, ycat, Tin, cout, st);
-        ggml_tensor * yp = ggml_permute(c, y3, 1, 2, 0, 3);
-        ggml_tensor * yc = ggml_cont(c, yp);
-        ggml_tensor * up = ggml_reshape_2d(c, yc, (int64_t) Tin * st, cout);              // [T·st, cout]
-        h = up;
-            // ---- 3 × ResBlock1 求和（第 j>0 块的求和融进第 3 对 conv 的 epilogue）----
+        if (merge) {
+            auto fn = st == 2 ? v2_interleave<2> : st == 8 ? v2_interleave<8> : v2_interleave<10>;
+            h = ggml_custom_4d(c, GGML_TYPE_F32, Tin*st, cout, 1, 1, groups, (int)gs.size(),
+                               fn, GGML_N_TASKS_MAX, nullptr);
+            ggml_set_name(h, "interleave");
+        } else {
+            ggml_tensor * y3 = ggml_reshape_3d(c, ycat, Tin, cout, st);
+            ggml_tensor * yp = ggml_permute(c, y3, 1, 2, 0, 3);
+            h = ggml_reshape_2d(c, ggml_cont(c, yp), Tin*st, cout);
+        }
+        // During validation both paths see exactly the same activation.
+        const bool at_tail = tail && mode != decoder::original && i == tail->stage();
+        if (at_tail && probe) h = tail->probe;
+        if (at_tail && !tail->keep_branch()) {
+            learned = tail->run(c, h, nullptr, probe);
+            if (shared) break;
+        }
+        // ---- 3 × ResBlock1 求和 ----
         ggml_tensor * sum = nullptr;
-        for (int j = 0; j < n_res; j++) {
-            const int blk = i * n_res + j;
-            ggml_tensor * hx = h;
-            for (int k = 0; k < 3; k++) {
-                const int dil = res_dil[(size_t) k];
-                snprintf(wn, sizeof(wn), "dec.resblocks.%d.convs1.%d.weight", blk, k);
-                ggml_tensor * w1 = need(wn);
-                const int pad1 = ((int) w1->ne[0] / 2) * dil;
-                snprintf(nm, sizeof(nm), "rb%d.c1.%d", blk, k);
-                ggml_tensor * yy = v2_conv(c, w1, hx, bias_of(wn), nullptr,
-                                           pad1, dil, 0.1f, 1.0f, 0.1f, nm);
-                snprintf(wn, sizeof(wn), "dec.resblocks.%d.convs2.%d.weight", blk, k);
-                ggml_tensor * w2 = need(wn);
-                const int pad2 = (int) w2->ne[0] / 2;
-                snprintf(nm, sizeof(nm), "rb%d.c2.%d", blk, k);
-                // k==2 是块内最后一对 conv：把「前面块的部分和」当 res 交给 epilogue
-                // ((bias+acc)+res) 与 res+hx 位级相同（两数相加可交换）
-                hx = v2_conv(c, w2, yy, bias_of(wn), hx,
-                             pad2, 1, 0.0f, 1.0f, 0.0f, nm);
+#ifdef GGML_CPU_CONV_DIRECT_1D_TILES
+        // Build the ordinary interleave lazily. If all branches use tiles,
+        // consume the phase groups directly and omit that node from the graph.
+        ggml_tensor * tiled = nullptr;
+        if (!tile_filters.empty() && h->ne[0] >= 2048) {
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 5
+            if (merge && !at_tail && cout >= 96) {
+                snprintf(wn, sizeof(wn), "dec.resblocks.%d.convs1.0.weight", i*n_res);
+                if (tile_filters.count(need(wn)))
+                    tiled = ggml_cpu_conv_direct_1d_phase_tiles(c,groups,(int)gs.size(),(int)Tin,cout);
             }
+#endif
+            if (!tiled) tiled = ggml_cpu_conv_direct_1d_to_tiles(c, h);
+        }
+#endif
+        for (int j = at_tail && shared ? n_res-1 : 0; j < n_res; j++) {
+            const int blk = i * n_res + j;
+            auto convolve = [&](int part, int k, ggml_tensor * x, ggml_tensor * skip) -> ggml_tensor * {
+                const int dil = part == 1 ? res_dil[(size_t) k] : 1;
+                const float slope = part == 1 ? .1f : 0.f;
+                snprintf(wn, sizeof(wn), "dec.resblocks.%d.convs%d.%d.weight", blk, part, k);
+                snprintf(nm, sizeof(nm), "rb%d.c%d.%d", blk, part, k);
+                auto * w = need(wn);
+                auto * b = bias_of(wn);
+#ifdef GGML_CPU_CONV_DIRECT_1D_TILES
+                if (x->ne[2] > 1) {
+                    const auto it = tile_filters.find(w);
+                    if (it == tile_filters.end()) return nullptr;
+                    auto * y = ggml_cpu_conv_direct_1d_tiled(c, w, it->second, x, b, skip, dil, slope, slope);
+                    if (y) ggml_set_name(y->src[0], nm);
+                    return y;
+                }
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 3
+                if (!w->data && !materialize(w)) return nullptr;
+#endif
+#endif
+                auto * y = v2_conv(c, w, x, b, skip, (int(w->ne[0])/2)*dil, dil, slope, 1.f, slope, nm, true);
+#ifdef GGML_CPU_CONV_DIRECT_1D_CACHE
+                const auto it = filters.find(w);
+                if (it != filters.end()) ggml_cpu_conv_direct_1d_use_cache(y,it->second);
+#endif
+                return y;
+            };
+            auto branch = [&](ggml_tensor * hx) {
+                for (int k = 0; k < 3 && hx; ++k) {
+                    auto * yy = convolve(1,k,hx,nullptr);
+                    hx = yy ? convolve(2,k,yy,hx) : nullptr;
+                }
+                return hx;
+            };
+            const bool keep = at_tail && tail->keep_branch() && j == n_res-1;
+            ggml_tensor * hx = nullptr;
+#ifdef GGML_CPU_CONV_DIRECT_1D_TILES
+            if (tiled) {
+                // A custom checkpoint may have a mixture of unsupported
+                // shapes. Retry the whole branch in its original layout.
+                auto * y = branch(tiled);
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 5
+                if (y && !keep && (!sum || ggml_cpu_conv_direct_1d_tile_add(y,sum))) {
+                    // Visit the previous sum before the next branch, keeping
+                    // its six intermediate activations out of the live set.
+                    if (sum) ggml_build_forward_expand(gdec.g, sum);
+                    sum = y;
+                    continue;
+                }
+                if (sum && sum->ne[2] > 1)
+                    sum = ggml_cpu_conv_direct_1d_from_tiles(c, sum, nullptr);
+#endif
+                if (y) {
+                    hx = ggml_cpu_conv_direct_1d_from_tiles(c, y, keep ? nullptr : sum);
+                    if (hx && !keep) {
+                        sum = hx;
+                        continue;
+                    }
+                }
+            }
+#endif
+            if (!hx) hx = branch(h);
+            if (!hx) { gdec.release(); return false; }
+            if (keep) learned = tail->run(c, h, hx, probe);
             sum = sum ? ggml_add(c, sum, hx) : hx;
         }
+        if (at_tail && shared) break;
+#if GGML_CPU_CONV_DIRECT_1D_TILES >= 5
+        if (sum && sum->ne[2] > 1)
+            sum = ggml_cpu_conv_direct_1d_from_tiles(c, sum, nullptr);
+#endif
         h = sum;   // 均值 1/3 与 LeakyReLU 融进下一级 conv 的 in_scale/in_slope
         }
-    // conv_post (k=7 pad=3, 无 bias) + tanh；leaky_slope < 0 = tanh
-    ggml_tensor * out = v2_conv(c, need("dec.conv_post.weight"), h,
-                                bias_of("dec.conv_post.weight"), nullptr,
-                                3, 1, -1.0f, mean_scale, 0.1f, "conv_post");
+    // Generator.forward uses F.leaky_relu(x) with the default 0.01 here.
+    // The upsampling and residual layers above use modules.LRELU_SLOPE (0.1).
+    ggml_tensor * post = need("dec.conv_post.weight");
+    ggml_tensor * bias = bias_of("dec.conv_post.weight");
+    if ((probe || shared || mode == decoder::compare) && !learned) { gdec.release(); return false; }
+    ggml_tensor * out;
+    if (mode == decoder::first_stage) {
+        out = h;
+    } else if (shared) {
+        out = learned;
+    } else
+#ifdef GSV_V2_AVX512
+    if (v2_vector_ops(backend) && n_res == 3 && post->ne[0] == 7 && post->ne[1] == h->ne[1] &&
+        post->ne[2] == 1 && ggml_is_contiguous(post) && ggml_is_contiguous(h)) {
+        ggml_tensor * args[] = {h, post, bias};
+        out = ggml_custom_4d(c, GGML_TYPE_F32, h->ne[0], 1, 1, 1, args, bias ? 3 : 2,
+                             v2_post, GGML_N_TASKS_MAX, nullptr);
+        ggml_set_name(out, "conv_post");
+    } else
+#endif
+    {
+        out = v2_conv(c, post, h, bias, nullptr, 3, 1, -1.0f, mean_scale, 0.01f, "conv_post");
+    }
     ggml_set_output(out);
     gdec.out = out;
-    gdec.g = ggml_new_graph_custom(c, 65536, false);
     ggml_build_forward_expand(gdec.g, out);
+    if (probe || mode == decoder::compare) {
+        gdec.aux = learned;
+        ggml_set_output(learned);
+        ggml_build_forward_expand(gdec.g, learned);
+    }
     gdec.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     if (!ggml_gallocr_alloc_graph(gdec.ga, gdec.g)) {
         fprintf(stderr, "[gsv_v2] dec graph alloc failed (T=%d)\n", T);
-        abort();
+        gdec.release();
+        return false;
     }
     if (getenv("GSV_V2_DEBUG")) ggml_graph_print(gdec.g);
+    return true;
+}
+
+void gsv_v2sovits::impl::load_tail(const char * path) {
+    if (!path || !*path) return;
+    tail.reset(new gsv_v2_tail::network);
+    if (!ggml_backend_is_cpu(backend) || sr != 32000 ||
+        !gsv_v2_tail::compatible(dec_channels, ups, ups_k, res_dil, n_res) ||
+        !tail->load(path, dec_channels)) {
+        fprintf(stderr, "[gsv_v2] shared decoder disabled: incompatible model, file or backend\n");
+        tail.reset();
+        return;
+    }
+    // At the cut the graph starts from fixed probes in the side file.
+    // The full generator computes responses for this particular checkpoint.
+    double snr = -1;
+    if (build_dec(1, decoder::probe) &&
+        ggml_backend_graph_compute(backend, gdec.g) == GGML_STATUS_SUCCESS)
+        snr = tail->condition(gdec.out, gdec.aux);
+    gdec.release();
+    if (!std::isfinite(snr) || snr < 30) {
+        fprintf(stderr, "[gsv_v2] shared decoder disabled: probe SNR %.2f dB\n", snr);
+        tail.reset();
+    } else if (verbose) {
+        fprintf(stderr, "[gsv_v2] shared decoder probe SNR %.2f dB\n", snr);
+    }
+}
+
+void gsv_v2sovits::impl::check_tail(const float * z, int T, const float * ge) {
+    // Four synthetic probes can miss a bandwidth mismatch on a real voice.
+    // Run both paths on the same bounded prefix once, before releasing audio.
+    const int n = std::min(T, 128);
+    gsv_v2_tail::comparison score;
+    if (build_dec(n, decoder::compare)) {
+        std::vector<float> prefix(size_t(n)*hidden);
+        for (int i = 0; i < hidden; ++i)
+            std::copy_n(z + size_t(i)*T, n, prefix.data() + size_t(i)*n);
+        ggml_backend_tensor_set(gdec.in, prefix.data(), 0, prefix.size()*sizeof(float));
+        ggml_backend_tensor_set(gdec.ge, ge, 0, size_t(gin)*sizeof(float));
+        if (ggml_backend_graph_compute(backend, gdec.g) == GGML_STATUS_SUCCESS &&
+            ggml_are_same_shape(gdec.out, gdec.aux) && ggml_nelements(gdec.aux) == n*up_total)
+            score = gsv_v2_tail::inspect((const float *)gdec.out->data, (const float *)gdec.aux->data,
+                                         size_t(n)*up_total);
+    }
+    gdec.release();
+    // A silent prefix cannot validate a voice. Keep the original decoder for
+    // this utterance and try the next one before enabling the shared graph.
+    if (score.silent) return;
+    if (!score.ok()) tail.reset();
+    tail_checked = true;
+    fprintf(stderr, "[gsv_v2] shared decoder %s, speech SNR %.2f dB, high-pass SNR %.2f dB\n",
+            tail ? "active" : "disabled", score.snr, score.high_snr);
 }
 
 // ------------------------------------------------------------------ vq 图 (ssl_proj + 码本)
@@ -977,6 +1338,14 @@ gsv_v2sovits * gsv_v2sovits::load(const std::string & gguf_path, const gsv_v2sov
     s.gin = kv_u32("v2sovits.gin_channels", 512);
     s.hidden = kv_u32("v2sovits.hidden", 192);
     s.n_flow = kv_u32("v2sovits.n_layers_flow", 4);
+    s.use_sv = s.has("sv_emb.weight");
+    const char * low_ram = getenv("GSV_LOW_RAM");
+    s.low_ram = low_ram && strcmp(low_ram, "1") == 0;
+    // Older converters mislabeled 32 kHz Pro checkpoints as v2 or 44.1 kHz.
+    if (s.use_sv && s.has("dec.ups.0.weight_v")) {
+        s.ver = s.src("dec.ups.0.weight_v")->ne[0] == 20 ? "v2proplus" : "v2pro";
+        s.sr = 32000;
+    }
 
     // 家族表：只有 ConvTranspose1d 的步长不能从权重形状唯一反推（K=16 既可能 s=10 也可能 s=8），
     // 其余全部由权重形状校验。步长表来自 GPT_SoVITS/configs/s2*.json。
@@ -988,7 +1357,6 @@ gsv_v2sovits * gsv_v2sovits::load(const std::string & gguf_path, const gsv_v2sov
         s.ups_k = { 16, 16, 8, 2, 2 };
     }
     s.n_stage = (int) s.ups.size();
-    s.res_k = { 3, 7, 11 };
     s.res_dil = { 1, 3, 5 };
     s.up_total = 1;
     for (int u : s.ups) s.up_total *= u;
@@ -998,14 +1366,23 @@ gsv_v2sovits * gsv_v2sovits::load(const std::string & gguf_path, const gsv_v2sov
         delete m; return nullptr;
     }
     {
-        int want_in = 512;
+        s.dec_channels = (int) s.src("dec.conv_pre.weight")->ne[2];
+        int want_in = s.dec_channels;
         for (int u : s.ups) { (void) u; want_in /= 2; }
         ggml_tensor * cp = s.src("dec.conv_post.weight");
-        if ((int) cp->ne[1] != want_in)
-            fprintf(stderr, "[gsv_v2] 警告: conv_post 输入 %d != 512/2^%d=%d\n",
-                    (int) cp->ne[1], s.n_stage, want_in);
+        if (s.hidden != 192 || s.src("dec.conv_pre.weight")->ne[1] != s.hidden ||
+            s.src("dec.conv_pre.weight")->ne[0] != 7 || cp->ne[0] != 7 || cp->ne[2] != 1 ||
+            (s.dec_channels != 512 && s.dec_channels != 768) || cp->ne[1] != want_in) {
+            fprintf(stderr, "[gsv_v2] inconsistent decoder width %d -> %d\n", s.dec_channels, (int) cp->ne[1]);
+            delete m; return nullptr;
+        }
         ggml_tensor * cd = s.src("dec.cond.weight");
-        if (cd && (int) cd->ne[1] != s.gin) {
+        if (!cd || cd->ne[0] != 1 || cd->ne[2] != s.dec_channels ||
+            cd->ne[1] != (s.use_sv ? 1024 : 512)) {
+            fprintf(stderr, "[gsv_v2] invalid decoder conditioning shape\n");
+            delete m; return nullptr;
+        }
+        if ((int) cd->ne[1] != s.gin) {
             fprintf(stderr, "[gsv_v2] 警告: dec.cond 输入 %d != KV gin %d（以权重为准）\n",
                     (int) cd->ne[1], s.gin);
             s.gin = (int) cd->ne[1];
@@ -1022,28 +1399,86 @@ gsv_v2sovits * gsv_v2sovits::load(const std::string & gguf_path, const gsv_v2sov
             delete m; return nullptr;
         }
         const int cin = (int) t->ne[2];
-        const int want_cin = 512 >> i;
-        if (cin != want_cin) {
+        const int want_cin = s.dec_channels >> i;
+        if (cin != want_cin || t->ne[1] != want_cin / 2) {
             fprintf(stderr, "[gsv_v2] %s: 输入通道 %d != %d（upsample_initial_channel 不同的家族）\n",
                     nm, cin, want_cin);
             delete m; return nullptr;
         }
     }
-    // v2Pro/v2ProPlus 的 sv_emb 需要外部声纹模型（20480 维）；没有 sv_emb 时按 repo 的
-    // version != v2pro 分支走（只用 ref_enc 的 ge）。
-    if (s.has("sv_emb.weight"))
-        fprintf(stderr, "[gsv_v2] 注意: 该文件含 sv_emb（v2Pro 声纹条件），本实现只用 ref_enc 的 ge\n");
+    // Work back from conv_post through the widest residual path at each
+    // scale. Standard kernels give a radius of 60 at each stage and a final
+    // overlap of 11 input frames per side, including conv_pre.
+    int64_t halo = 3, transform = 3;
+    for (int i = s.n_stage - 1; i >= 0; --i) {
+        int64_t radius = 0, transformed = 0;
+        const int channels = s.dec_channels >> (i+1);
+        for (int j = 0; j < s.n_res; ++j) {
+            int64_t reach = 0, span = 0;
+            for (int k = 0; k < 3; ++k) {
+                for (int c = 1; c <= 2; ++c) {
+                    char name[96];
+                    snprintf(name, sizeof(name), "dec.resblocks.%d.convs%d.%d.weight_v", i*s.n_res+j, c, k);
+                    const auto * w = s.src(name);
+                    const int dil = c == 1 ? s.res_dil[k] : 1;
+                    if (!w || w->ne[0] <= 0 || w->ne[0]%2 == 0 || w->ne[0] > INT_MAX/dil ||
+                        w->ne[1] != channels || w->ne[2] != channels) {
+                        fprintf(stderr, "[gsv_v2] invalid residual kernel %s\n", name);
+                        delete m; return nullptr;
+                    }
+                    reach += (w->ne[0]/2)*dil;
+                    // A transformed tile also sees rounding and quantization
+                    // error from its other lanes, beyond the nominal kernel.
+                    const int64_t kernel = w->ne[0];
+                    const int64_t extent = kernel == 7 || kernel == 11 ? 32-(kernel+1)/2 :
+                                           kernel == 3 ? 4 : kernel/2;
+                    span += extent*dil;
+                }
+            }
+            radius = std::max(radius, reach);
+            transformed = std::max(transformed, span);
+        }
+        const int pad = (s.ups_k[i] - s.ups[i])/2;
+        halo = (halo + radius + pad + s.ups[i] - 1)/s.ups[i];
+        if (i == 0) {
+            if (transform > INT_MAX) { delete m; return nullptr; }
+            s.after_first_halo = int((transform + s.ups[0] - 1)/s.ups[0]);
+        }
+        transform = (transform + transformed + pad + s.ups[i] - 1)/s.ups[i];
+    }
+    if (transform > INT_MAX/2-4) { delete m; return nullptr; }
+    s.dec_halo = (int)halo + 3;
+    s.transform_halo = (int)transform + 3;
+    if (s.use_sv) {
+        s.ge_w = s.read_f32("ge_to512.weight");
+        s.ge_b = s.read_f32("ge_to512.bias");
+        const ggml_tensor * sv = s.src("sv_emb.weight");
+        if (s.ge_w.size() != size_t(512 * s.gin) || s.ge_b.size() != 512 ||
+            s.src("ge_to512.weight")->ne[0] != s.gin || !s.has("prelu.weight") || !s.has("sv_emb.bias") ||
+            !ggml_is_matrix(sv) || sv->ne[0] != 20480 || sv->ne[1] != s.gin ||
+            (sv->type != GGML_TYPE_F16 && sv->type != GGML_TYPE_F32 && sv->type != GGML_TYPE_BF16)) {
+            fprintf(stderr, "[gsv_v2] invalid speaker projection\n");
+            delete m; return nullptr;
+        }
+    }
 
-    // 码本大小 / ssl 维度从权重读
-    if (ggml_tensor * e = s.src("quantizer.vq.layers.0._codebook.embed")) {
-        // torch [K, D] → ggml ne = [D, K]
-        s.ssl_dim = (int) e->ne[0];
-        s.cb_size = (int) e->ne[1];
+    // HuBERT and enc_p use 768 channels, GPT emits indices into this 1024-row codebook.
+    const auto * codebook = s.src("quantizer.vq.layers.0._codebook.embed");
+    const auto * proj = s.src("ssl_proj.weight");
+    const auto * bias = s.src("ssl_proj.bias");
+    if (!codebook || !ggml_is_matrix(codebook) || codebook->ne[0] != s.ssl_dim ||
+        codebook->ne[1] != s.cb_size || !proj || proj->ne[0] != s.ssl_k ||
+        proj->ne[1] != s.ssl_dim || proj->ne[2] != s.ssl_dim || proj->ne[3] != 1 ||
+        !bias || ggml_nelements(bias) != s.ssl_dim) {
+        fprintf(stderr, "[gsv_v2] expected a 1024 x 768 codebook and matching ssl_proj\n");
+        delete m;
+        return nullptr;
     }
 
     s.plan_weights();
     s.create_folded();
     s.fill_folded();
+    s.load_tail(getenv("GSV_V2_TAIL"));
 
     // enc_p（同一 GGUF 的 enc_p.* 前缀；v2 与 v5 的 TextEncoder 同构）
     {
@@ -1051,6 +1486,7 @@ gsv_v2sovits * gsv_v2sovits::load(const std::string & gguf_path, const gsv_v2sov
         ec.device = cfg.device;
         ec.n_threads = cfg.n_threads;
         ec.verbose = cfg.verbose;
+        ec.low_ram = s.low_ram;
         const std::string f = cfg.encp_file.empty() ? gguf_path : cfg.encp_file;
         s.encp = gsv_encp::load(f, ec);
         if (!s.encp) { fprintf(stderr, "[gsv_v2] enc_p 加载失败 (%s)\n", f.c_str()); delete m; return nullptr; }
@@ -1072,6 +1508,32 @@ int gsv_v2sovits::upsample() const { return p->up_total; }
 int gsv_v2sovits::codebook_size() const { return p->cb_size; }
 int gsv_v2sovits::hidden() const { return p->hidden; }
 int gsv_v2sovits::gin_channels() const { return p->gin; }
+bool gsv_v2sovits::needs_speaker_embedding() const { return p->use_sv; }
+
+bool gsv_v2sovits::add_speaker_embedding(std::vector<float> & ge, const std::vector<float> & sv) {
+    impl & s = *p;
+    if (!s.use_sv || ge.size() != size_t(s.gin) || sv.size() != 20480) return false;
+    auto bias = s.read_f32("sv_emb.bias");
+    auto slope = s.read_f32("prelu.weight");
+    if (bias.size() != ge.size() || slope.size() != ge.size()) return false;
+    // Stream the 1024 x 20480 projection once per reference. Holding both
+    // the F16 file buffer and an F32 copy would cost an additional 120 MiB.
+    const auto * weight = s.src("sv_emb.weight");
+    const int64_t id = gguf_find_tensor(s.gf, "sv_emb.weight");
+    if (id < 0 || fseek(s.fp, (long) (s.data_off + gguf_get_tensor_offset(s.gf, id)), SEEK_SET)) return false;
+    std::vector<char> raw(ggml_row_size(weight->type, sv.size()));
+    std::vector<float> row(sv.size());
+    for (size_t i = 0; i < ge.size(); ++i) {
+        if (fread(raw.data(), 1, raw.size(), s.fp) != raw.size()) return false;
+        v2_to_f32(raw.data(), row.data(), sv.size(), weight->type);
+        double projected = bias[i];
+        for (size_t j = 0; j < sv.size(); ++j) projected += sv[j] * row[j];
+        ge[i] += (float) projected;
+        if (ge[i] < 0.f) ge[i] *= slope[i];
+        if (!std::isfinite(ge[i])) return false;
+    }
+    return true;
+}
 int gsv_v2sovits::frame_rate() const { return p->sr / p->up_total; }
 void gsv_v2sovits::last_stage_ms(double & encp_ms, double & flow_ms, double & dec_ms) const {
     encp_ms = p->ms_encp; flow_ms = p->ms_flow; dec_ms = p->ms_dec;
@@ -1081,15 +1543,15 @@ void gsv_v2sovits::last_stage_ms(double & encp_ms, double & flow_ms, double & de
 bool gsv_v2sovits::codes_from_ssl(const float * ssl, int T, std::vector<int32_t> & codes) {
     impl & s = *p;
     codes.clear();
-    if (T < s.ssl_stride) {
+    if (!ssl || T < s.ssl_stride) {
         fprintf(stderr, "[gsv_v2] ssl 帧数 %d 太少 (需要 >= %d)\n", T, s.ssl_stride);
         return false;
     }
     if (T != s.gvq.T) s.build_vq(T);
     // ggml [T, D] 的 flat 索引是 t + T*d，与 torch [D, T] 的 d*T+t 完全相同 → 直接搬
-    std::vector<float> xs(ssl, ssl + (size_t) T * s.ssl_dim);
-    ggml_backend_tensor_set(s.gvq.in, xs.data(), 0, xs.size() * 4);
+    ggml_backend_tensor_set(s.gvq.in, ssl, 0, (size_t) T * s.ssl_dim * sizeof(float));
     if (ggml_backend_graph_compute(s.backend, s.gvq.g) != GGML_STATUS_SUCCESS) {
+        s.gvq.release();
         fprintf(stderr, "[gsv_v2] vq graph compute failed\n");
         return false;
     }
@@ -1097,6 +1559,7 @@ bool gsv_v2sovits::codes_from_ssl(const float * ssl, int T, std::vector<int32_t>
     const int K = s.cb_size;
     std::vector<float> dot((size_t) K * Tc);
     ggml_backend_tensor_get(s.gvq.out, dot.data(), 0, dot.size() * 4);
+    if (s.low_ram) s.gvq.release();
     codes.resize((size_t) Tc);
     for (int t = 0; t < Tc; t++) {
         // torch: dist = -(x² - 2xE + E²), argmax → 2xE - E² 最大（x² 与码选择无关）
@@ -1113,6 +1576,10 @@ bool gsv_v2sovits::codes_from_ssl(const float * ssl, int T, std::vector<int32_t>
 // ------------------------------------------------------------------ 码本 + ×2
 void gsv_v2sovits::decode_codes(const int32_t * codes, int Tc, std::vector<float> & q768) const {
     const impl & s = *p;
+    if (!codes || Tc <= 0 || Tc > INT_MAX/2) {
+        q768.clear();
+        return;
+    }
     const int D = s.ssl_dim, T = 2 * Tc;
     q768.assign((size_t) D * T, 0.0f);
     for (int t = 0; t < T; t++) {
@@ -1129,10 +1596,22 @@ bool gsv_v2sovits::encode_p(const int32_t * codes, int Tc, const int32_t * phone
                             double speed) {
     impl & s = *p;
     const auto t0 = std::chrono::steady_clock::now();
+    T = 0;
+    if (!codes || Tc <= 0 || Tc > INT_MAX/2 || !phones || n_phones <= 0 || !ge ||
+        !std::isfinite(speed) || speed <= 0) return false;
     std::vector<float> q;
     decode_codes(codes, Tc, q);
     const int Tq = 2 * Tc;
     std::vector<float> mo, lo;
+    float projected[512];
+    if (s.use_sv) {
+        for (int i = 0; i < 512; ++i) {
+            double z = s.ge_b[i];
+            for (int j = 0; j < s.gin; ++j) z += ge[j] * s.ge_w[i*s.gin+j];
+            projected[i] = (float) z;
+        }
+        ge = projected;
+    }
     if (!s.encp->encode(q.data(), Tq, phones, n_phones, ge, mo, lo, nullptr, (float) speed)) return false;
     T = (int) (mo.size() / (size_t) s.hidden);
     m_ = std::move(mo);
@@ -1143,45 +1622,133 @@ bool gsv_v2sovits::encode_p(const int32_t * codes, int Tc, const int32_t * phone
 
 // ------------------------------------------------------------------ flow
 bool gsv_v2sovits::flow_reverse(const float * zp, int T, const float * ge, std::vector<float> & z) {
+    if (!zp || !ge || T <= 0) return false;
     impl & s = *p;
     const auto t0 = std::chrono::steady_clock::now();
     if (T != s.gflow.T) s.build_flow(T);
     // torch [C,T] ↔ ggml [T,C] 在内存里是同一份数据（flat = c*T + t = t + T*c）
-    std::vector<float> x(zp, zp + (size_t) T * s.hidden);
-    ggml_backend_tensor_set(s.gflow.in, x.data(), 0, x.size() * 4);
+    ggml_backend_tensor_set(s.gflow.in, zp, 0, (size_t) T * s.hidden * sizeof(float));
     ggml_backend_tensor_set(s.gflow.ge, ge, 0, (size_t) s.gin * 4);
     if (ggml_backend_graph_compute(s.backend, s.gflow.g) != GGML_STATUS_SUCCESS) {
+        s.gflow.release();
         fprintf(stderr, "[gsv_v2] flow graph compute failed\n");
         return false;
     }
-    std::vector<float> y(x.size());
-    ggml_backend_tensor_get(s.gflow.out, y.data(), 0, y.size() * 4);
-    z.assign(y.begin(), y.end());       // 同一份内存布局，直接拷
+    z.resize((size_t) T * s.hidden);
+    ggml_backend_tensor_get(s.gflow.out, z.data(), 0, z.size() * sizeof(float));
     s.ms_flow = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     // 剖析放在取完输出之后：逐节点重算会撞上 gallocr 的 buffer 复用
     if (getenv("GSV_V2_PROFILE")) v2_profile_graph(s.backend, s.gflow, "flow");
+    if (s.low_ram) s.gflow.release();
     return true;
 }
 
 // ------------------------------------------------------------------ dec
 bool gsv_v2sovits::decode_wav(const float * z, int T, const float * ge, std::vector<float> & wav) {
+    if (!z || !ge || T <= 0 || T > INT_MAX/p->up_total) return false;
     impl & s = *p;
     const auto t0 = std::chrono::steady_clock::now();
-    if (T != s.gdec.T) s.build_dec(T);
-    std::vector<float> x(z, z + (size_t) T * s.hidden);
-    ggml_backend_tensor_set(s.gdec.in, x.data(), 0, x.size() * 4);
-    ggml_backend_tensor_set(s.gdec.ge, ge, 0, (size_t) s.gin * 4);
-    if (ggml_backend_graph_compute(s.backend, s.gdec.g) != GGML_STATUS_SUCCESS) {
-        fprintf(stderr, "[gsv_v2] dec graph compute failed\n");
-        return false;
+    if (s.tail && !s.tail_checked) s.check_tail(z, T, ge);
+    const int limit = s.dec_channels == 768 ? 512 : 896;
+    const char * cpu = getenv("GSV_V2_CPU");
+    const bool transformed = cpu && strcmp(cpu, "1") == 0 && ggml_backend_is_cpu(s.backend);
+    // At 500 Hz the overlap needed by spectral filtering is much larger
+    // than at 4 kHz. Compute this stage once before cropping. Bound its
+    // allocation too, since the low-level API can accept very long signals.
+    const bool after_first = transformed && s.low_ram && T > limit && T <= 3*limit;
+    int halo = after_first ? s.after_first_halo : transformed ? s.transform_halo : s.dec_halo;
+    if (s.tail) {
+        // The original halo covers the retained branch. Add the entire
+        // receptive field of the new layers, rounded up to input frames.
+        const int rate = 160*s.tail->phases();
+        halo += (s.tail->radius() + rate - 1)/rate;
     }
-    const size_t n = (size_t) ggml_nelements(s.gdec.out);
-    wav.resize(n);
-    ggml_backend_tensor_get(s.gdec.out, wav.data(), 0, n * 4);
+    const int stride = limit - 2*halo;
+    if (s.low_ram && T > limit && stride <= 0) return false;
+    const int parts = s.low_ram && T > limit ? (T - 2*halo + stride - 1)/stride : 1;
+    // Equal window sizes reuse one graph. Anchor the final window to the
+    // signal end so its internal padding matches the complete utterance.
+    const int width = parts == 1 ? T : (T - 2*halo + parts - 1)/parts + 2*halo;
+    std::vector<float> prefix;
+    if (after_first) {
+        if (!s.build_dec(T, impl::decoder::first_stage)) return false;
+        ggml_backend_tensor_set(s.gdec.in, z, 0, size_t(T)*s.hidden*sizeof(float));
+        ggml_backend_tensor_set(s.gdec.ge, ge, 0, size_t(s.gin)*sizeof(float));
+        if (ggml_backend_graph_compute(s.backend, s.gdec.g) != GGML_STATUS_SUCCESS) {
+            s.gdec.release();
+            return false;
+        }
+        prefix.resize(ggml_nelements(s.gdec.out));
+        ggml_backend_tensor_get(s.gdec.out, prefix.data(), 0, prefix.size()*sizeof(float));
+        s.gdec.release();
+    }
+    const auto mode = s.tail && s.tail_checked ? impl::decoder::shared : impl::decoder::original;
+    if (width != s.gdec.T && !s.build_dec(width, mode, after_first)) {
+        if (!s.tail) return false;
+        s.tail.reset();
+        if (!s.build_dec(width, impl::decoder::original, after_first)) return false;
+    }
+    std::vector<float> tile;
+    if (parts > 1 && !after_first) tile.resize((size_t) width * s.hidden);
+    wav.resize((size_t) T * s.up_total);
+    int done = 0;
+    for (int i = 0; i < parts; ++i) {
+        const int start = std::min(i * (width - 2*halo), T - width);
+        const int end = i+1 == parts ? T : start + width - halo;
+#ifdef GGML_CONV_DIRECT_1D_ORIGIN
+        if (parts > 1 && ggml_backend_is_cpu(s.backend)) {
+            // Reuse the graph but keep transform windows aligned to the
+            // utterance, including the final, right-anchored crop.
+            for (int j = 0; j < ggml_graph_n_nodes(s.gdec.g); ++j) {
+                auto * op = ggml_graph_node(s.gdec.g, j);
+                if (op->op != GGML_OP_CONV_DIRECT_1D) continue;
+                // A phase convolution can produce an extra position before
+                // cropping. Its input still spans exactly the window width.
+                const int64_t time = op->src[1]->ne[0];
+                if (time % width == 0)
+                    ggml_conv_direct_1d_set_origin(op, start * int(time / width));
+            }
+        }
+#endif
+        if (after_first) {
+            // Host-accessible CPU input. Avoid a second staging buffer.
+            const int rate = s.ups[0];
+            auto * input = static_cast<float *>(s.gdec.in->data);
+            for (int c = 0; c < s.dec_channels/2; ++c)
+                std::copy_n(prefix.data() + (size_t(c)*T + start)*rate, width*rate, input + size_t(c)*width*rate);
+        } else {
+            if (parts > 1) {
+                for (int c = 0; c < s.hidden; ++c)
+                    std::copy_n(z + (size_t)c*T + start, width, tile.data() + (size_t)c*width);
+            }
+            ggml_backend_tensor_set(s.gdec.in, parts > 1 ? tile.data() : z, 0,
+                                    (size_t) width * s.hidden * sizeof(float));
+            ggml_backend_tensor_set(s.gdec.ge, ge, 0, (size_t) s.gin * sizeof(float));
+        }
+        if (ggml_backend_graph_compute(s.backend, s.gdec.g) != GGML_STATUS_SUCCESS) {
+            s.gdec.release();
+            if (s.tail && mode == impl::decoder::shared) {
+                fprintf(stderr, "[gsv_v2] shared decoder failed, retrying with the original decoder\n");
+                s.tail.reset();
+                if (!s.build_dec(width, impl::decoder::original, after_first)) return false;
+                // Replay every window so two decoders never meet at a seam.
+                done = 0;
+                i = -1;
+                continue;
+            }
+            fprintf(stderr, "[gsv_v2] dec graph compute failed\n");
+            return false;
+        }
+        ggml_backend_tensor_get(s.gdec.out, wav.data() + (size_t)done*s.up_total,
+                                (size_t)(done-start)*s.up_total*sizeof(float),
+                                (size_t)(end-done)*s.up_total*sizeof(float));
+        done = end;
+    }
     // 剖析放在取回输出之后：逐节点重算会撞上 gallocr 的 buffer 复用，
     // 会把最终输出覆盖掉（数值本身不受影响，但必须先把 wav 取走）
-    if (getenv("GSV_V2_PROFILE")) v2_profile_graph(s.backend, s.gdec, "dec");
     s.ms_dec = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (getenv("GSV_V2_PROFILE")) v2_profile_graph(s.backend, s.gdec, "dec");
+    if (s.low_ram) s.gdec.release();
     return true;
 }
 
@@ -1192,17 +1759,17 @@ bool gsv_v2sovits::synthesize(const int32_t * codes, int Tc, const int32_t * pho
                               const float * zp_override, int T_override) {
     impl & s = *p;
     wav.clear();
-    std::vector<float> m, logs, zp;
+    std::vector<float> zp;
     int T = 0;
     if (zp_override && T_override > 0) {
         T = T_override;
         zp.assign(zp_override, zp_override + (size_t) T * s.hidden);
         s.ms_encp = 0.0;
     } else {
-        if (!encode_p(codes, Tc, phones, n_phones, ge, m, logs, T, speed)) return false;
+        std::vector<float> logs;
+        if (!encode_p(codes, Tc, phones, n_phones, ge, zp, logs, T, speed)) return false;
         // z_p = m + ε·exp(logs)·noise_scale （ε ~ N(0,1)：Box-Muller + gsv_rng，与 gsv_dit 同式）
         gsv_rng rng(seed ? seed : 1);
-        zp.assign((size_t) s.hidden * T, 0.0f);
         for (int c = 0; c < s.hidden; c++) {
             for (int t = 0; t < T; t++) {
                 float u1 = rng.uniform01();
@@ -1210,7 +1777,7 @@ bool gsv_v2sovits::synthesize(const int32_t * codes, int Tc, const int32_t * pho
                 if (u1 < 1e-30f) u1 = 1e-30f;
                 const float eps = std::sqrt(-2.0f * std::log(u1)) * std::cos(6.283185307179586f * u2);
                 const float lg = logs[(size_t) c * T + t];
-                zp[(size_t) c * T + t] = m[(size_t) c * T + t] + eps * std::exp(lg) * noise_scale;
+                zp[(size_t) c * T + t] += eps * std::exp(lg) * noise_scale;
             }
         }
     }

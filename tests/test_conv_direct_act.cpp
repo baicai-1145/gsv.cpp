@@ -6,11 +6,13 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
-static const int T = 64, IC = 32, OC = 32, K = 3;
+// Multiple full 96-sample tiles plus a tail, including the 64-channel fast path.
+static const int T = 389, IC = 32, OC = 64, K = 3;
 
 static ggml_tensor * conv_direct(ggml_context * c, ggml_tensor * w, ggml_tensor * x,
                                  ggml_tensor * b, float slope) {
@@ -70,6 +72,27 @@ int main(int argc, char ** argv) {
     }
 
     int failures = 0;
+#if defined(__linux__)
+    const char * prev = std::getenv("GSV_TIME_CONV");
+    const std::string saved = prev ? prev : "";
+    const bool had_value = prev != nullptr;
+    for (int threads : {1, 2}) {
+        ggml_backend_cpu_set_n_threads(backends[0], threads);
+        for (int mode : {0, 1, 2}) {
+            std::vector<float> a, z;
+            setenv("GSV_TIME_CONV", "0", 1);
+            const bool ok = run_on(backends[0], x, w, b, mode, a, "reference");
+            setenv("GSV_TIME_CONV", "1", 1);
+            if (!ok || !run_on(backends[0], x, w, b, mode, z, "time") || a.size() != z.size() ||
+                std::memcmp(a.data(), z.data(), a.size() * sizeof(float))) {
+                printf("CPU time convolution mismatch threads=%d mode=%d\n", threads, mode);
+                failures++;
+            }
+        }
+    }
+    if (had_value) setenv("GSV_TIME_CONV", saved.c_str(), 1);
+    else unsetenv("GSV_TIME_CONV");
+#endif
     for (size_t bi = 0; bi < backends.size(); bi++) {
         std::vector<float> raw;
         if (!run_on(backends[bi], x, w, b, 2, raw, names[bi].c_str())) { failures++; continue; }

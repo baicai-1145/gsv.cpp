@@ -47,11 +47,13 @@ public:
 
     // ---- 元数据（来自 GGUF KV + 权重形状校验）----
     const std::string & version() const;   // "v2" / "v2pro" / "v2proplus"
-    int sample_rate() const;               // 32000 / 32000 / 44100
+    int sample_rate() const;               // 32000
     int upsample() const;                  // Π ups = sr / 50  (v2 家族恒为 640)
     int codebook_size() const;             // 1024
     int hidden() const;                    // 192 (inter_channels)
-    int gin_channels() const;              // 512
+    int gin_channels() const;
+    bool needs_speaker_embedding() const;
+    bool add_speaker_embedding(std::vector<float> & ge, const std::vector<float> & sv);
     int frame_rate() const;                // 50 (25 Hz 语义码 ×2)
 
     // ---- S1: 参考侧 ssl → 语义码（repo SynthesizerTrn.extract_latent）----

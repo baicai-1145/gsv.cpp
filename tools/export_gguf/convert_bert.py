@@ -16,6 +16,7 @@ QT = {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="models/chinese-roberta-wwm-ext-large")
+    ap.add_argument("--student", help="BertModel directory with projection.pt from distill_bert.py")
     ap.add_argument("--out", default="models/gsv-bert-f32.gguf")
     ap.add_argument("--spec", default="", help="attn=q8_0,ffn=q8_0,emb=f32 (默认 f32)")
     args = ap.parse_args()
@@ -30,9 +31,17 @@ def main():
             return gguf.GGMLQuantizationType.F32
         return QT.get(SPEC.get(group, "f32"), gguf.GGMLQuantizationType.F32)
 
-    from transformers import AutoModelForMaskedLM
-    m = AutoModelForMaskedLM.from_pretrained(args.model).eval()
-    sd = m.state_dict()
+    if args.student:
+        from transformers import BertModel
+        m = BertModel.from_pretrained(args.student, add_pooling_layer=False).eval()
+        sd = {"bert." + k: v for k, v in m.state_dict().items()}
+        proj = torch.load(os.path.join(args.student, "projection.pt"), map_location="cpu", weights_only=True)
+        if proj["weight"].shape != (1024, m.config.hidden_size) or proj["bias"].shape != (1024,):
+            raise ValueError("invalid student output projection")
+    else:
+        from transformers import AutoModelForMaskedLM
+        m = AutoModelForMaskedLM.from_pretrained(args.model).eval()
+        sd = m.state_dict()
     cfg = m.config
     H = cfg.hidden_size
 
@@ -47,7 +56,7 @@ def main():
     w.add_uint32("bert.vocab", cfg.vocab_size)
     w.add_uint32("bert.max_pos", cfg.max_position_embeddings)
     # 需要的层数: 取 hidden_states[-3] -> 第 (n_layer-2) 层的输出, 即跑 0..n_layer-3 层
-    w.add_uint32("bert.layers_used", cfg.num_hidden_layers - 2)
+    w.add_uint32("bert.layers_used", cfg.num_hidden_layers if args.student else cfg.num_hidden_layers - 2)
 
     def add(name, t, group):
         arr = t.detach().float().numpy()
@@ -60,6 +69,9 @@ def main():
         w.add_tensor(name, arr, raw_dtype=qt)
 
     P = "bert."
+    if args.student:
+        add(P + "proj_w", proj["weight"], "attn")
+        add(P + "proj_b", proj["bias"], "norm")
     add(P + "word_emb", sd["bert.embeddings.word_embeddings.weight"], "emb")
     add(P + "pos_emb", sd["bert.embeddings.position_embeddings.weight"], "emb")
     add(P + "type_emb", sd["bert.embeddings.token_type_embeddings.weight"], "type")

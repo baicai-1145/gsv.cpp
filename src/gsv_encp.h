@@ -7,6 +7,7 @@ struct gsv_encp_cfg {
     int  n_threads = 0;
     bool verbose   = false;
     std::string device;
+    bool low_ram   = false;  // Release graph buffers after copying out the features.
 };
 
 class gsv_encp {

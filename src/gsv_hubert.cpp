@@ -13,7 +13,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
+#define GSV_POS_AVX2 1
+#endif
 #include <string>
 #include <vector>
 
@@ -547,7 +550,9 @@ static void hubert_pos_conv(const std::vector<float> & x, int T,
     // 输出帧全量累加在 acc[T][OB] (~T*OB*4B) 里, 内层跨 o 向量化。
     // 权重总读取降到一遍 (18.9MB), 累加顺序与旧实现一致 (k, ic 顺序不变) => 数值逐位相同。
     // xt 为通道主序 [C][Tpad]: 读 x 沿 t 连续 (帧主序时每 (k,ic) 要跳 49 条 cache line, 16x 放大)
-    const int TPAD = T + K - 1 + 8;   // +8 供尾块 8 宽越界读 (读到零填充)
+    // The AVX2 kernel loads all seven vectors even for a one-frame tail.
+    const int FB = 56;
+    const int TPAD = (T + FB - 1) / FB * FB + K - 1;
     if ((int) xt.size() != C * TPAD) {
         xt.assign((size_t) C * TPAD, 0.0f);   // 首次: 全零 (padding 区永远保持零)
     }
@@ -567,7 +572,6 @@ static void hubert_pos_conv(const std::vector<float> & x, int T,
     //   => 每个 w 元素只读一遍 (18.9MB), x 留在 L1/L2
     // 累加顺序 (ic, k 递增) 与初版 (k, ic 递增) 不同 —— 见下方 N 顺序说明
     // 内核一次覆盖 56 帧 (7 个 YMM 累加器); 长音频按 56 帧分块 (块内 (ic,k) 累加顺序不变 -> 数值不变)
-    const int FB = 56;
 #pragma omp parallel for schedule(static) collapse(2)
     for (int g = 0; g < G; g++) {
         for (int ob = 0; ob < CG; ob += 8) {
@@ -576,6 +580,7 @@ static void hubert_pos_conv(const std::vector<float> & x, int T,
                 for (int o = 0; o < 8; o++) {
                     const int c = g * CG + ob + o;
                     const float * wp = w + (size_t)c * (CG * K);
+#ifdef GSV_POS_AVX2
                     __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
                     __m256 a4 = a0, a5 = a0, a6 = a0;
                     for (int ic = 0; ic < CG; ic++) {
@@ -598,6 +603,15 @@ static void hubert_pos_conv(const std::vector<float> & x, int T,
                     _mm256_storeu_ps(tmp + 16, a2); _mm256_storeu_ps(tmp + 24, a3);
                     _mm256_storeu_ps(tmp + 32, a4); _mm256_storeu_ps(tmp + 40, a5);
                     _mm256_storeu_ps(tmp + 48, a6);
+#else
+                    float tmp[FB] = {};
+                    for (int ic = 0; ic < CG; ic++) {
+                        const float * xp = &xt[(size_t)(g * CG + ic) * TPAD + tb];
+                        for (int k = 0; k < K; k++)
+                            for (int t = 0; t < nb; t++)
+                                tmp[t] = std::fma(wp[ic*K + k], xp[k + t], tmp[t]);
+                    }
+#endif
                     float * yc = &y[(size_t)c];
                     for (int t = 0; t < nb; t++) {
                         const float v = tmp[t] + bias[c];

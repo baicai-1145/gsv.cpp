@@ -1,4 +1,5 @@
 #include "gsv_ar.h"
+#include "gsv_ar_cpu.h"
 #include "gsv_device.h"
 #include "gsv_progress.h"
 
@@ -8,19 +9,20 @@
 #include "ggml-cpu.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
 #include <chrono>
 
-static bool g_prof = false;
-static double g_ms_build = 0, g_ms_copy = 0, g_ms_compute = 0, g_ms_io = 0;
-static double g_ms_mask = 0, g_ms_samp = 0, g_ms_emb = 0;   // host 侧分桶
-static int    g_steps = 0;
+static thread_local double g_ms_build = 0, g_ms_copy = 0, g_ms_compute = 0, g_ms_io = 0;
+static thread_local double g_ms_mask = 0, g_ms_samp = 0, g_ms_emb = 0;
+static thread_local int g_steps = 0;
 // prefill 单独计时 (TTFT)
-static double g_pf_build = 0, g_pf_copy = 0, g_pf_compute = 0, g_pf_io = 0;
+static thread_local double g_pf_build = 0, g_pf_copy = 0, g_pf_compute = 0, g_pf_io = 0;
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now().time_since_epoch()).count();
@@ -31,7 +33,7 @@ static void prof_reset() {
     g_steps = 0;
 }
 static void prof_report(const char * tag) {
-    if (!g_prof) return;
+    if (!getenv("GSV_AR_PROFILE")) return;
     printf("[prof:%s] prefill(build/copy/compute/io) = %.1f/%.1f/%.1f/%.1f ms\n", tag, g_pf_build, g_pf_copy, g_pf_compute, g_pf_io);
     printf("[prof:%s] steps=%d build=%.1fms copy=%.1fms compute=%.1fms other=%.1fms (per-step: %.2f/%.2f/%.2f)\n",
            tag, g_steps, g_ms_build, g_ms_copy, g_ms_compute, g_ms_io,
@@ -77,6 +79,17 @@ static inline ggml_tensor * mm_batch(ggml_context * ctx, ggml_tensor * w, ggml_t
 }
 
 struct gsv_ar::impl {
+    bool packed_ar = false;
+    bool fast_prefill = false;
+    bool fused_prefill = false;
+    ggml_tensor * mm_batch(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, int * padding = nullptr) {
+#ifdef GSV_AR_AVX
+        if (packed_ar && w != predict) return gsv_cpu::linear(ctx,w,x,x->ne[1] > 1 ? padding : nullptr);
+#else
+        (void) padding;
+#endif
+        return ::mm_batch(ctx,w,x);
+    }
     // hparams
     int D = 512, NH = 16, HD = 32, NL = 24, VOCAB = 1025, EOS = 1024, PHONES_VOCAB = 732, BERT_DIM = 1024;
     // weights
@@ -105,11 +118,12 @@ struct gsv_ar::impl {
     ggml_backend_buffer_t cbuf = nullptr;
     std::vector<ggml_tensor *> kc_t, vc_t;   // 各 [HD, Lmax, NH, B]
     int Lmax_alloc = 0;
-    // KV cache 元素类型: F32 (默认, 与历史版本数值完全一致) 或 F16 (GSV_AR_KV_F16=1)。
+    // CPU 默认 F16。打包的 Q8_0 线性层还可选择逐头的 8 位 KV。
     // 解码每步 flash 都要把整个 KV 历史读一遍 —— L≈450 时 44MB/token, 占解码 DRAM
     // 流量的 1/3; F16 把这份流量减半 (llama.cpp 的 KV cache 默认也是 F16)。
-    // 默认关: 保持既有 v5/v2 路径逐位不变; 需要在 gsv_ar 之外选开。
     bool kv_f16 = false;
+    bool kv_q8 = false;
+    bool low_ram = false;
 
     void alloc_cache(int Lmax, int B) {
         if (cctx && Lmax_alloc >= Lmax && cache.B == B) return;
@@ -121,15 +135,27 @@ struct gsv_ar::impl {
         ggml_init_params ip = { ggml_tensor_overhead() * (2 * NL + 8), NULL, true };
         cctx = ggml_init(ip);
         kc_t.resize(NL); vc_t.resize(NL);
+        kv_q8 = packed_ar && kv_f16 && !use_graph_cache && HD==32 &&
+                Lmax<=4096 && getenv("GSV_KV8") && atoi(getenv("GSV_KV8"))==1;
         for (int li = 0; li < NL; li++) {
+            if (kv_q8) {
+                // Each 16-token key group includes the key and value scales.
+                kc_t[li] = ggml_new_tensor_4d(cctx, GGML_TYPE_I32, 10, (Lmax+15)&~15, NH, B);
+                vc_t[li] = ggml_new_tensor_4d(cctx, GGML_TYPE_I32,  8, (Lmax+15)&~15, NH, B);
+                continue;
+            }
             kc_t[li] = ggml_new_tensor_4d(cctx, kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, HD, Lmax, NH, B);
             vc_t[li] = ggml_new_tensor_4d(cctx, kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, HD, Lmax, NH, B);
         }
         cbuf = ggml_backend_alloc_ctx_tensors(cctx, backend);
         if (!cbuf) { fprintf(stderr, "[gsv_ar] cache alloc failed\n"); exit(1); }
-        for (int li = 0; li < NL; li++) {
-            ggml_backend_tensor_memset(kc_t[li], 0, 0, ggml_nbytes(kc_t[li]));
-            ggml_backend_tensor_memset(vc_t[li], 0, 0, ggml_nbytes(vc_t[li]));
+        // Only bucketed attention reads masked padding. Exact-length views read
+        // the prefill and appended columns only, so leave unused pages untouched.
+        if (use_graph_cache) {
+            for (int li = 0; li < NL; li++) {
+                ggml_backend_tensor_memset(kc_t[li], 0, 0, ggml_nbytes(kc_t[li]));
+                ggml_backend_tensor_memset(vc_t[li], 0, 0, ggml_nbytes(vc_t[li]));
+            }
         }
         Lmax_alloc = Lmax;
         cache.B = B;
@@ -186,6 +212,19 @@ struct gsv_ar::impl {
         if (fuse_act) return ggml_add_act(ctx, a, b, act);
         ggml_tensor * t = ggml_add(ctx, a, b);
         return act == GGML_ACT_RELU ? ggml_relu(ctx, t) : ggml_gelu_erf(ctx, t);
+    }
+
+    bool valid_batch(const std::vector<gsv_ar_request> & reqs, int generated) const {
+        if (reqs.empty() || generated < 0 || generated > Y_PE_MAX) return false;
+        const auto prompt = reqs.front().prompt.size();
+        if (prompt > (size_t) (Y_PE_MAX - generated)) return false;
+        for (const auto & r : reqs) {
+            if (r.prompt.size() != prompt || r.phones.empty() || r.phones.size() > Y_PE_MAX ||
+                r.bert.size() != r.phones.size() * BERT_DIM) return false;
+            for (int id : r.phones) if (id < 0 || id >= text_emb->ne[1]) return false;
+            for (int id : r.prompt) if (id < 0 || id >= audio_emb->ne[1]) return false;
+        }
+        return true;
     }
 
     void mk_pe() {
@@ -245,7 +284,7 @@ struct gsv_ar::impl {
     // 首步: 全前向, 输出 logits [B,V] 与各层 K/V cache
     void run_first(const std::vector<float> & xy_host, const std::vector<float> & feat_host,
                    const std::vector<float> & mask_host, int S,
-                   std::vector<float> & logits_out) {
+                   std::vector<float> & logits_out, int * padding = nullptr) {
         const int B = cache.B;
         const double t_a = now_ms();
         ggml_init_params ip = { ggml_tensor_overhead() * 16384, NULL, true };
@@ -257,9 +296,21 @@ struct gsv_ar::impl {
         ggml_tensor * mask16 = ggml_cast(ctx, mask, GGML_TYPE_F16);
         // bert 投影在图内 (增广权重 [W|b] × [feat; 1]): host 侧不再做 30M MAC 循环
         ggml_tensor * cur = ggml_add(ctx, x, ggml_mul_mat(ctx, bert_aug, feat));
+        // 所有位置都要写入 K/V。最后一层注意力之后只消费末位 logits，
+        // CPU Q8 单句或已打包的批次可跳过前 S-1 个位置的输出投影和前馈层。
+        const char * vnni = std::getenv("GSV_VNNI");
+        const bool last_only = (B == 1 || packed_ar) && vnni && vnni[0] == '1' && !vnni[1] &&
+            ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+            ws.back().out_w->type == GGML_TYPE_Q8_0 && ws.back().f1w->type == GGML_TYPE_Q8_0 &&
+            ws.back().f2w->type == GGML_TYPE_Q8_0;
+        bool fuse_cache = false;
+#ifdef GSV_AR_FAST_KV
+        fuse_cache = fused_prefill && kv_q8 && HD == 32 && S <= 4096 && S > prompt_len &&
+                     gsv_cpu::prefill_bf16_available();
+#endif
         std::vector<ggml_tensor *> kout(NL), vout(NL);
         for (int li = 0; li < NL; li++) {
-            ggml_tensor * qkv = ggml_add(ctx, mm_batch(ctx, ws[li].qkv_w, cur), ws[li].qkv_b);
+            ggml_tensor * qkv = ggml_add(ctx, mm_batch(ctx, ws[li].qkv_w, cur, padding), ws[li].qkv_b);
             ggml_tensor * qkv4 = ggml_reshape_4d(ctx, qkv, D, 3, S, B);
             // 视图直送 (省每层 6 次 cont): qkv 行内序是 (hd, nh), S 维步长 = 12D
             // -> (HD,NH,S,B) 视图再 permute(0,2,1,3) 即 flash 布局 (S>1 时真正的转置由
@@ -272,28 +323,64 @@ struct gsv_ar::impl {
             ggml_tensor * kh = ggml_permute(ctx, kv, 0, 2, 1, 3);
             ggml_tensor * vh = ggml_permute(ctx, vv, 0, 2, 1, 3);
             kout[li] = kh; vout[li] = vh;
-            ggml_tensor * attn_out = ggml_flash_attn_ext(ctx, qh, kh, vh, mask16, 1.0f / std::sqrt((float)HD), 0.0f, 0.0f);
+            ggml_tensor * attn_out;
+#ifdef GSV_AR_FAST_KV
+            if (fuse_cache) {
+                ggml_tensor * args[] = {qh, kh, vh, mask16, kc_t[li], vc_t[li]};
+                attn_out = ggml_custom_4d(ctx, GGML_TYPE_F32, HD, NH, S, B, args, 6,
+                                          gsv_cpu::prefill_q8, GGML_N_TASKS_MAX, padding);
+            } else
+#endif
+#ifdef GSV_AR_AVX
+            if (fast_prefill && HD == 32 && S <= 4096 && S > prompt_len) {
+                ggml_tensor * args[] = {qh,kh,vh,mask16};
+                attn_out = ggml_custom_4d(ctx,GGML_TYPE_F32,HD,NH,S,B,args,4,
+                                         gsv_cpu::prefill_attention,GGML_N_TASKS_MAX,padding);
+            } else
+#endif
+            attn_out = ggml_flash_attn_ext(ctx, qh, kh, vh, mask16, 1.0f / std::sqrt((float)HD), 0.0f, 0.0f);
             attn_out = ggml_reshape_4d(ctx, attn_out, D, S, B, 1);
             attn_out = ggml_reshape_3d(ctx, attn_out, D, S, B);
-            ggml_tensor * o = mm_batch(ctx, ws[li].out_w, attn_out);
+            if (last_only && li == NL - 1) {
+                cur = ggml_cont(ctx, ggml_view_3d(ctx, cur, D, 1, B, cur->nb[1], cur->nb[2], (S - 1)*cur->nb[1]));
+                attn_out = ggml_cont(ctx, ggml_view_3d(ctx, attn_out, D, 1, B, attn_out->nb[1], attn_out->nb[2], (S - 1)*attn_out->nb[1]));
+            }
+            ggml_tensor * o = mm_batch(ctx, ws[li].out_w, attn_out, padding);
             ggml_tensor * n1 = ln_affine(ctx, cur, o, ws[li].out_b, ln_pack[2*li+0].wb, ln_pack[2*li+0].n, 1e-5f);
-            ggml_tensor * h = add_act(ctx, mm_batch(ctx, ws[li].f1w, n1), ws[li].f1b, GGML_ACT_RELU);
-            h = mm_batch(ctx, ws[li].f2w, h);
+            ggml_tensor * h = add_act(ctx, mm_batch(ctx, ws[li].f1w, n1, padding), ws[li].f1b, GGML_ACT_RELU);
+            h = mm_batch(ctx, ws[li].f2w, h, padding);
             cur = ln_affine(ctx, n1, h, ws[li].f2b, ln_pack[2*li+1].wb, ln_pack[2*li+1].n, 1e-5f);
         }
         ggml_tensor * logits = mm_batch(ctx, predict, cur);
-        ggml_tensor * last_view = ggml_view_3d(ctx, logits, VOCAB, 1, B, logits->nb[1], logits->nb[2], (int64_t)(S - 1) * logits->nb[1]);
-        ggml_tensor * last = ggml_cont(ctx, last_view);   // tensor_get 是裸 memcpy, 需连续
+        ggml_tensor * last = logits;
+        if (!last_only) {
+            ggml_tensor * last_view = ggml_view_3d(ctx, logits, VOCAB, 1, B, logits->nb[1], logits->nb[2], (int64_t)(S - 1) * logits->nb[1]);
+            last = ggml_cont(ctx, last_view);   // tensor_get 是裸 memcpy, 需连续
+        }
         ggml_set_output(last);
         // K/V 直接写入常驻 cache (无 host 往返)
         std::vector<ggml_tensor *> kcpy(NL), vcpy(NL);
-        for (int li = 0; li < NL; li++) {
+        for (int li = 0; !fuse_cache && li < NL; li++) {
+#ifdef GSV_AR_AVX
+            if (kv_q8) {
+                ggml_tensor * args[] = {kout[li],vout[li],kc_t[li],vc_t[li]};
+                kcpy[li] = ggml_custom_4d(ctx,GGML_TYPE_F32,1,1,1,1,args,4,
+                                         gsv_cpu::prefill_kv,GGML_N_TASKS_MAX,nullptr);
+                continue;
+            }
+#endif
             kcpy[li] = ggml_cpy(ctx, kout[li], ggml_view_4d(ctx, kc_t[li], HD, S, NH, B, kc_t[li]->nb[1], kc_t[li]->nb[2], kc_t[li]->nb[3], 0));
             vcpy[li] = ggml_cpy(ctx, vout[li], ggml_view_4d(ctx, vc_t[li], HD, S, NH, B, vc_t[li]->nb[1], vc_t[li]->nb[2], vc_t[li]->nb[3], 0));
         }
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, 16384, false);
-        ggml_build_forward_expand(graph, last);
-        for (int li = 0; li < NL; li++) { ggml_build_forward_expand(graph, kcpy[li]); ggml_build_forward_expand(graph, vcpy[li]); }
+        // Materialize each layer's K/V before its QKV allocation can be reused.
+        const bool layerwise = packed_ar || low_ram;
+        if (!layerwise) ggml_build_forward_expand(graph, last);
+        for (int li = 0; !fuse_cache && li < NL; li++) {
+            ggml_build_forward_expand(graph, kcpy[li]);
+            if (vcpy[li]) ggml_build_forward_expand(graph, vcpy[li]);
+        }
+        if (layerwise) ggml_build_forward_expand(graph, last);
         ggml_gallocr_alloc_graph(galloc, graph);
         const double t_b = now_ms();
         ggml_backend_tensor_set(x, xy_host.data(), 0, xy_host.size() * 4);
@@ -305,21 +392,27 @@ struct gsv_ar::impl {
         logits_out.assign((size_t)VOCAB * B, 0.0f);
         ggml_backend_tensor_get(last, logits_out.data(), 0, logits_out.size() * 4);
         const double t_e = now_ms();
-        g_pf_build += t_b - t_a; g_pf_copy += t_c - t_b; g_pf_compute += t_d - t_c; g_pf_io += t_e - t_d;
+        // The decode profile below covers one request, including its own prefill.
+        g_pf_build = t_b - t_a; g_pf_copy = t_c - t_b; g_pf_compute = t_d - t_c; g_pf_io = t_e - t_d;
         cache.len = S;
         ggml_free(ctx);
     }
 
     // 解码步: x [B,1,D]; 每序列 mask = (k < pad_len[b])
-    void run_decode(const std::vector<float> & x_host, const std::vector<int> & pad_len, std::vector<float> & logits_out) {
+    void run_decode(const std::vector<float> & x_host, const std::vector<int> & pad_len,
+                    std::vector<float> & logits_out, int * rows = nullptr,
+                    gsv_ar_alignment::sample * peaks = nullptr, int text_end = 0, int prompt_phones = 0) {
         const double t_a = now_ms();
-        const int B = cache.B;
+#ifdef GSV_AR_AVX
+        // User data must stay alive until the whole decode graph has run.
+        gsv_cpu::decode_rows plain{rows, nullptr, 0, 0, 0}, probes[3];
+#endif
+        const int B = rows ? (int)(x_host.size()/D) : cache.B;
         const int L = cache.len + 1;
         const double t_m0 = now_ms();
         std::vector<ggml_fp16_t> mask_host((size_t)L * B);
         for (int b = 0; b < B; b++)
-            for (int k = 0; k < L; k++)
-                mask_host[(size_t)k + (size_t)b * L] = ggml_fp32_to_fp16((k < pad_len[b]) ? -INFINITY : 0.0f);
+            std::fill_n(mask_host.data() + (size_t)b * L, pad_len[rows ? rows[b] : b], ggml_fp32_to_fp16(-INFINITY));
         g_ms_mask += now_ms() - t_m0;
 
         ggml_init_params ip = { ggml_tensor_overhead() * 2048, NULL, true };
@@ -342,11 +435,35 @@ struct gsv_ar::impl {
             // 不再 concat 整段 cache —— 那会每层每步复制 L 列 K/V (L≈200 时 2.0 ms/token,
             // 实测占解码 29%); 写->读顺序由根的先后顺序保证: cpy 根先 expand, logits 根后 expand,
             // ggml 的节点序即执行序, 且节点间有 barrier。
-            writes.push_back(ggml_cpy(ctx, ksrc, k_col_view(ctx, li, cache.len)));
-            writes.push_back(ggml_cpy(ctx, vsrc, v_col_view(ctx, li, cache.len)));
-            ggml_tensor * kfull = k_view(ctx, li, cache.len + 1);
-            ggml_tensor * vfull = v_view(ctx, li, cache.len + 1);
-            ggml_tensor * attn_out = ggml_flash_attn_ext(ctx, qh, kfull, vfull, mask, 1.0f / std::sqrt((float)HD), 0.0f, 0.0f);
+            ggml_tensor * attn_out;
+#ifdef GSV_AR_AVX
+            if (kv_q8) {
+                ggml_tensor * args[] = {qh,ksrc,vsrc,kc_t[li],vc_t[li],mask};
+                auto * data = &plain;
+                if (peaks && li >= 3 && li <= 5) {
+                    data = &probes[li-3];
+                    *data = {rows, peaks, li, text_end, prompt_phones};
+                }
+                attn_out = ggml_custom_4d(ctx,GGML_TYPE_F32,HD,NH,1,B,args,6,
+                                         gsv_cpu::decode_q8,GGML_N_TASKS_MAX,data);
+            } else
+#endif
+            {
+                writes.push_back(ggml_cpy(ctx, ksrc, k_col_view(ctx, li, cache.len)));
+                writes.push_back(ggml_cpy(ctx, vsrc, v_col_view(ctx, li, cache.len)));
+                ggml_tensor * kfull = k_view(ctx, li, cache.len + 1);
+                ggml_tensor * vfull = v_view(ctx, li, cache.len + 1);
+#ifdef GSV_AR_AVX
+                if (packed_ar && kv_f16 && HD == 32 && L <= 4096) {
+                    ggml_tensor * args[] = {qh, kfull, vfull, mask};
+                    attn_out = ggml_custom_4d(ctx, GGML_TYPE_F32, HD, NH, 1, B, args, 4,
+                                              gsv_cpu::decode_attention, GGML_N_TASKS_MAX, nullptr);
+                } else
+#endif
+                {
+                    attn_out = ggml_flash_attn_ext(ctx, qh, kfull, vfull, mask, 1.0f / std::sqrt((float)HD), 0.0f, 0.0f);
+                }
+            }
             attn_out = ggml_reshape_3d(ctx, attn_out, D, 1, B);
             ggml_tensor * o = mm_batch(ctx, ws[li].out_w, attn_out);
             ggml_tensor * n1 = ln_affine(ctx, cur, o, ws[li].out_b, ln_pack[2*li+0].wb, ln_pack[2*li+0].n, 1e-5f);
@@ -480,10 +597,6 @@ struct gsv_ar::impl {
         cache.len = L;
     }
 
-    void emb_lookup(int tok, float * out) const {
-        const float * base = h_audio_emb.data();
-        for (int d = 0; d < D; d++) out[d] = base[(size_t)tok * D + d];
-    }
 };
 
 gsv_ar::gsv_ar() : p(new impl()) {}
@@ -555,6 +668,8 @@ if (!dev) { fprintf(stderr, "[gsv_ar] no usable backend device"); delete m; retu
     if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && cfg.n_threads > 0)
         ggml_backend_cpu_set_n_threads(s.backend, cfg.n_threads);
     s.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(s.backend));
+    const char * low_ram = getenv("GSV_LOW_RAM");
+    s.low_ram = low_ram && strcmp(low_ram, "1") == 0 && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
 
     gguf_init_params gip = { /*no_alloc*/ true, &s.wctx };
     s.gf = gguf_init_from_file(gguf_path.c_str(), gip);
@@ -593,6 +708,12 @@ if (!dev) { fprintf(stderr, "[gsv_ar] no usable backend device"); delete m; retu
     s.PHONES_VOCAB = kv_u32("ar.phoneme_vocab_size", 732);
     s.EOS          = kv_u32("ar.eos", 1024);
     s.BERT_DIM     = 1024;
+    if (s.NH <= 0 || s.D <= 0 || s.D % s.NH || s.NL <= 0 ||
+        s.VOCAB <= 0 || s.EOS < 0 || s.EOS >= s.VOCAB) {
+        fprintf(stderr, "[gsv_ar] invalid AR dimensions\n");
+        delete m;
+        return nullptr;
+    }
     s.HD           = s.D / s.NH;
 
     auto t = [&](const char * n) {
@@ -644,6 +765,12 @@ if (!dev) { fprintf(stderr, "[gsv_ar] no usable backend device"); delete m; retu
     if (!(s.bert_proj    = t("ar.bert_proj")))    { delete m; return nullptr; }
     if (!(s.bert_proj_b  = t("ar.bert_proj_b")))  { delete m; return nullptr; }
     // host 侧依赖的可直读权重必须是 F32 (bert_proj 当前在 host 侧投影; embedding 查表同理)
+    if (s.text_emb->ne[0] != s.D || s.audio_emb->ne[0] != s.D || s.audio_emb->ne[1] < s.VOCAB ||
+        s.bert_proj->ne[0] != s.BERT_DIM || s.bert_proj->ne[1] != s.D) {
+        fprintf(stderr, "[gsv_ar] inconsistent embedding shapes\n");
+        delete m;
+        return nullptr;
+    }
     if (s.bert_proj->type != GGML_TYPE_F32 || s.text_emb->type != GGML_TYPE_F32 || s.audio_emb->type != GGML_TYPE_F32) {
         fprintf(stderr, "[gsv_ar] text_emb/audio_emb/bert_proj 必须为 F32 (host 侧直读); 当前为 %d/%d/%d\n",
                 s.text_emb->type, s.audio_emb->type, s.bert_proj->type);
@@ -675,7 +802,6 @@ if (!dev) { fprintf(stderr, "[gsv_ar] no usable backend device"); delete m; retu
         s.h_text_alpha = a1; s.h_audio_alpha = a2;
     }
 
-    g_prof = getenv("GSV_AR_PROFILE") != nullptr;
     // 默认 f16: KV buffer 222 MiB -> 111 MiB, 且每步 k/v 写入与 attention 读取流量减半。
     // 实测波形不变 (wav cos 0.999917 / max_abs 1.293e-02, AR 1531 -> 1470 ms)。
     // 需要旧的 f32 行为时设 GSV_AR_KV_F32=1 (或 GSV_AR_KV_F16=0)。
@@ -717,6 +843,23 @@ if (!dev) { fprintf(stderr, "[gsv_ar] no usable backend device"); delete m; retu
     if (getenv("GSV_AR_NO_GRAPHCACHE")) s.use_graph_cache = false;
     if (getenv("GSV_NO_FUSE_LN"))  s.fuse_ln = false;
     if (getenv("GSV_NO_FUSE_ACT")) s.fuse_act = false;
+#ifdef GSV_AR_AVX
+    const char * fast = getenv("GSV_AR_PACK");
+    if (fast && strcmp(fast,"1")==0 && ggml_backend_dev_type(dev)==GGML_BACKEND_DEVICE_TYPE_CPU &&
+        gsv_cpu::supported()) {
+        s.packed_ar = true;
+        for (auto & l : s.ws)
+            for (auto * w : {l.qkv_w,l.out_w,l.f1w,l.f2w}) s.packed_ar &= gsv_cpu::can_pack(w);
+        if (s.packed_ar) {
+            const char * prefill = getenv("GSV_FAST_PREFILL");
+            s.fused_prefill = prefill && strcmp(prefill, "2") == 0;
+            s.fast_prefill = s.fused_prefill || (prefill && strcmp(prefill, "1") == 0);
+            for (auto & l : s.ws)
+                for (auto * w : {l.qkv_w,l.out_w,l.f1w,l.f2w}) gsv_cpu::pack(w);
+            if (cfg.verbose) printf("[gsv_ar] packed Q8 blocks\n");
+        }
+    }
+#endif
     s.mk_pe();
     if (cfg.verbose)
         printf("[gsv_ar] loaded %s: D=%d head=%d layers=%d vocab=%d EOS=%d bert=%d alpha=(%.4f, %.4f)\n",
@@ -729,8 +872,9 @@ if (!dev) { fprintf(stderr, "[gsv_ar] no usable backend device"); delete m; retu
 
 void gsv_ar::first_logits(const std::vector<gsv_ar_request> & reqs, std::vector<float> & logits_out) {
     impl & s = *p;
-    if (reqs.empty()) return;
-    if (s.prompt_len == 0) s.prompt_len = (int) reqs[0].prompt.size();
+    logits_out.clear();
+    if (!s.valid_batch(reqs, 0)) return;
+    s.prompt_len = (int) reqs[0].prompt.size();
     std::vector<float> xy, feat, mask;
     int S = 0, max_len = 0;
     s.build_inputs(reqs, xy, feat, mask, S, max_len);
@@ -745,14 +889,17 @@ gsv_ar_result gsv_ar::generate(const std::vector<gsv_ar_request> & reqs,
                                int early_stop_num,
                                int max_steps,
                                const std::vector<int32_t> * oracle_tokens,
-                               const std::vector<uint64_t> * seeds) {
+                               const std::vector<uint64_t> * seeds,
+                               int prompt_phones) {
     impl & s = *p;
     gsv_ar_result res;
     const int B = (int) reqs.size();
     if (B == 0) return res;
-    for (const auto & r : reqs)
-        if (r.prompt.size() != reqs[0].prompt.size())
-            fprintf(stderr, "[gsv_ar] warning: 批内 prompt 长度不一致\n");
+    const int gen_bound = early_stop_num >= 0 ? std::min(max_steps, early_stop_num) : max_steps;
+    if (max_steps < 1 || early_stop_num < -1 || !s.valid_batch(reqs, gen_bound)) {
+        fprintf(stderr, "[gsv_ar] invalid batch, prompt length or generation limit\n");
+        return res;
+    }
     s.prompt_len = (int) reqs[0].prompt.size();
 
     std::vector<float> xy, feat, mask, lg;
@@ -761,20 +908,20 @@ gsv_ar_result gsv_ar::generate(const std::vector<gsv_ar_request> & reqs,
     std::vector<int> pad_len(B, 0);
     for (int b = 0; b < B; b++) pad_len[b] = max_len - (int) reqs[b].phones.size();
 
-    // KV 按“实际可能生成的长度”分配, 不按 max_steps。early_stop 强制在生成 token 数超过它时
-    // 结束 (见下方 idx_list 的强制回收), 所以需要的槽位是 S + early_stop + 常数;
-    // 用 max_steps 会白占好几倍内存, 直接限制批大小 (B 倍线性放大)。
-    int gen_bound = max_steps;
-    if (early_stop_num > 0) gen_bound = std::min(max_steps, early_stop_num + 4);
+    // Early stop is a per-sequence bound, including when row zero has emitted EOS.
     s.alloc_cache(S + gen_bound + 8, B);
+    const bool monitor = prompt_phones >= 0 && prompt_phones < max_len && s.kv_q8 && s.NH == 16 && s.NL == 24;
+    std::vector<gsv_ar_alignment> alignment(monitor ? B : 0);
+    std::vector<gsv_ar_alignment::sample> peaks(monitor ? B : 0);
+    if (prompt_phones >= 0) res.skipped_phones.assign(B, 0);
     s.cache.len = 0;
-    s.run_first(xy, feat, mask, S, lg);
+    s.run_first(xy, feat, mask, S, lg, B > 1 ? pad_len.data() : nullptr);
     prof_reset();
 
     std::vector<std::vector<int32_t>> y(B);
     for (int b = 0; b < B; b++) y[b] = reqs[b].prompt;
-    std::vector<int32_t> idx_list(B, -1);
-    res.tokens.assign(B, {});
+    res.lens.assign(B, -1);
+    std::vector<float> row(s.VOCAB), probs(s.VOCAB), x_in((size_t) s.D * B);
     std::vector<gsv_rng> rng;
     rng.reserve(B);
     for (int b = 0; b < B; b++) {
@@ -786,61 +933,64 @@ gsv_ar_result gsv_ar::generate(const std::vector<gsv_ar_request> & reqs,
     }
     std::vector<float> prob_dump;   // [steps][V] (seq0), 由 GSV_AR_PROB_DUMP 触发
 
+    // Keep RNGs and the KV cache in their original slots. Only compact the
+    // working rows of CPU Q8 batches as individual sequences reach EOS.
+    std::vector<int> active(B);
+    for (int b = 0; b < B; ++b) active[b] = b;
     gsvprog::begin(2, max_steps);
     for (int idx = 0; idx < max_steps; idx++) {
         gsvprog::tick();
-        for (int b = 0; b < B; b++) {
-            if (idx_list[b] >= 0) continue;                  // 已完成
-            float row[1025];
-            memcpy(row, lg.data() + (size_t) b * s.VOCAB, sizeof(float) * s.VOCAB);
+        for (size_t i = 0; i < active.size(); ++i) {
+            const int b = active[i];
+            if (res.lens[b] >= 0) continue;
+            memcpy(row.data(), lg.data() + i * s.VOCAB, sizeof(float) * s.VOCAB);
             if (idx < 11) row[s.EOS] = -INFINITY;            // 至少 10 token 不停止 (等价 torch [:, :-1])
-            int32_t prev[4096];
             const int np = (int) y[b].size() < 4096 ? (int) y[b].size() : 4096;
-            for (int i = 0; i < np; i++) prev[i] = y[b][y[b].size() - np + i];
-            float probs[1025];
+            const int32_t * prev = np ? y[b].data() + y[b].size() - np : nullptr;
             const double t_s0 = now_ms();
-            gsv_logits_to_probs(sampler, row, s.VOCAB, prev, np, probs);
-            if (b == 0 && getenv("GSV_AR_PROB_DUMP")) prob_dump.insert(prob_dump.end(), probs, probs + s.VOCAB);
-            int tok = gsv_sample(probs, s.VOCAB, rng[b], nullptr);
+            gsv_logits_to_probs(sampler, row.data(), s.VOCAB, prev, np, probs.data());
+            if (b == 0 && getenv("GSV_AR_PROB_DUMP")) prob_dump.insert(prob_dump.end(), probs.begin(), probs.end());
+            int tok = gsv_sample(probs.data(), s.VOCAB, rng[b], nullptr);
             g_ms_samp += now_ms() - t_s0;
             if (oracle_tokens != nullptr && idx < (int) oracle_tokens->size()) tok = (*oracle_tokens)[idx];
-            y[b].push_back(tok);
-            if (tok == s.EOS) {
-                idx_list[b] = idx;
-                res.tokens[b].assign(y[b].begin(), y[b].end() - 1);
-                res.lens.push_back(idx);
+            if (tok < 0 || tok >= s.audio_emb->ne[1]) return {};
+            if (tok == s.EOS || idx == early_stop_num) {
+                res.lens[b] = idx;
+            } else {
+                y[b].push_back(tok);
             }
         }
-        if (early_stop_num != -1 && ((int) y[0].size() - s.prompt_len) > early_stop_num) {
-            for (int b = 0; b < B; b++)
-                if (idx_list[b] < 0) {
-                    idx_list[b] = idx;
-                    res.tokens[b].assign(y[b].begin(), y[b].end() - 1);
-                    res.lens.push_back(idx);
-                }
-        }
         bool any_unfinished = false;
-        for (int b = 0; b < B; b++) if (idx_list[b] < 0) any_unfinished = true;
-        if (!any_unfinished) break;
+        for (int b = 0; b < B; b++) if (res.lens[b] < 0) any_unfinished = true;
+        if (!any_unfinished || idx + 1 == max_steps) break;
 
-        std::vector<float> x_in((size_t) s.D * B, 0.0f);
         const double t_e0 = now_ms();
-        for (int b = 0; b < B; b++) {
-            float e[512];
-            s.emb_lookup(y[b].back(), e);
+        if (s.kv_q8) {
+            active.erase(std::remove_if(active.begin(), active.end(), [&](int b) { return res.lens[b] >= 0; }),
+                         active.end());
+            x_in.resize(active.size() * s.D);
+        }
+        for (size_t i = 0; i < active.size(); ++i) {
+            const int b = active[i];
+            const float * e = s.h_audio_emb.data() + (size_t) (res.lens[b] < 0 ? y[b].back() : s.EOS) * s.D;
             const int pos = s.prompt_len + idx;
             for (int d = 0; d < s.D; d++)
-                x_in[(size_t) d + (size_t) b * s.D] = e[d] + s.h_audio_alpha * s.pe_tab[(size_t) pos * s.D + d];
+                x_in[(size_t) d + i * s.D] = e[d] + s.h_audio_alpha * s.pe_tab[(size_t) pos * s.D + d];
         }
         g_ms_emb += now_ms() - t_e0;
         if (s.use_graph_cache) s.run_decode_cached(x_in, pad_len, lg);
-        else                   s.run_decode(x_in, pad_len, lg);
-    }
-    for (int b = 0; b < B; b++)
-        if (idx_list[b] < 0) {
-            res.tokens[b] = y[b];
-            res.lens.push_back(max_steps);
+        else {
+            const bool sample = monitor && idx % 4 == 0;
+            s.run_decode(x_in, pad_len, lg, s.kv_q8 ? active.data() : nullptr,
+                         sample ? peaks.data() : nullptr, max_len, prompt_phones);
+            if (sample) for (int b : active) alignment[b].observe(peaks[b]);
         }
+    }
+    for (int b = 0; b < B; b++) {
+        if (res.lens[b] < 0) res.lens[b] = max_steps;
+        if (monitor) res.skipped_phones[b] = alignment[b].skipped(max_len - pad_len[b] - prompt_phones);
+    }
+    res.tokens = std::move(y);
     prof_report("decode");
     const char * pd = getenv("GSV_AR_PROB_DUMP");
     if (pd != nullptr && !prob_dump.empty()) {
@@ -851,4 +1001,11 @@ gsv_ar_result gsv_ar::generate(const std::vector<gsv_ar_request> & reqs,
     return res;
 }
 
-void gsv_ar::release_cache() { if (p) p->free_cache(); }
+void gsv_ar::release_cache() {
+    if (!p) return;
+    p->free_cache();
+    if ((p->packed_ar || p->low_ram) && p->galloc) {
+        ggml_gallocr_free(p->galloc);
+        p->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(p->backend));
+    }
+}

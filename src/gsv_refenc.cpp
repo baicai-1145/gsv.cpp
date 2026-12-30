@@ -25,7 +25,6 @@
 
 static const int  C_IN   = 704;    // refer[:, :704]
 static const int  H_HID  = 128;    // style_hidden
-static const int  C_OUT  = 512;    // style_vector_dim (= gin_channels)
 static const int  K_CONV = 5;
 static const int  PAD    = (K_CONV - 1) / 2;
 static const int  N_HEAD = 2;
@@ -33,6 +32,7 @@ static const int  D_KV   = H_HID / N_HEAD;   // 64
 static const float TEMP  = 11.313708499f;    // sqrt(128)
 
 struct gsv_refenc::impl {
+    int out_dim = 0;
     ggml_backend_t backend = nullptr;
     ggml_backend_t s_back = nullptr;
     gguf_context * gf = nullptr;
@@ -186,7 +186,7 @@ gsv_refenc::~gsv_refenc() {
 }
 
 int gsv_refenc::in_dim()  const { return C_IN; }
-int gsv_refenc::out_dim() const { return C_OUT; }
+int gsv_refenc::out_dim() const { return p->out_dim; }
 
 gsv_refenc * gsv_refenc::load(const std::string & gguf_path, const gsv_refenc_cfg & cfg) {
     gsv_refenc * m = new gsv_refenc();
@@ -294,6 +294,12 @@ if (!dev) { fprintf(stderr, "[gsv_refenc] no usable backend device\n"); delete m
     }
     {
         ggml_tensor * w0 = ggml_get_tensor(s.wctx, "ref_enc.spectral.0.fc.weight");
+        ggml_tensor * fc = ggml_get_tensor(s.wctx, "ref_enc.fc.fc.weight");
+        if (!fc || fc->ne[0] != H_HID || (fc->ne[1] != 512 && fc->ne[1] != 1024)) {
+            fprintf(stderr, "[gsv_refenc] invalid style projection\n");
+            delete m; return nullptr;
+        }
+        s.out_dim = (int) fc->ne[1];
         if (!w0) { fprintf(stderr, "[gsv_refenc] missing ref_enc weights\n"); delete m; return nullptr; }
         if (w0->ne[0] != C_IN || w0->ne[1] != H_HID) {
             fprintf(stderr, "[gsv_refenc] spectral.0.fc.weight ne=[%d,%d], 期望 [%d,%d]\n",
@@ -302,7 +308,7 @@ if (!dev) { fprintf(stderr, "[gsv_refenc] no usable backend device\n"); delete m
         }
     }
     // 图按 T 编译; 首次 encode(T) 时构建, T 变化时重建
-    if (cfg.verbose) printf("[gsv_refenc] loaded %s (%d -> %d)\n", gguf_path.c_str(), C_IN, C_OUT);
+    if (cfg.verbose) printf("[gsv_refenc] loaded %s (%d -> %d)\n", gguf_path.c_str(), C_IN, s.out_dim);
     return m;
 }
 

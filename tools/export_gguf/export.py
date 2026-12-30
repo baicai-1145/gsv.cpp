@@ -39,8 +39,7 @@ KINDS = {
     "bert":    ("convert_bert.py",         None, False),
     "hubert":  ("convert_hubert.py",       None, False),
     "dhubert": ("convert_distilled_hubert.py", 102, False),
-    # v2-family SoVITS (VITS decoder). Not wired into the engine yet: the converter fixes the
-    # GGUF contract for src/gsv_v2sovits.cpp, which is still to be written.
+    # v2-family SoVITS (VITS decoder in src/gsv_v2sovits.cpp).
     "v2sovits": ("convert_v2sovits.py",    None, False),
 }
 
@@ -96,10 +95,10 @@ def main():
     ap.add_argument("--ckpt", required=True, help="input checkpoint (.ckpt / .pth / HF dir)")
     ap.add_argument("--out", required=True, help="output .gguf")
     ap.add_argument("--spec", default="", help="per-group dtypes, e.g. attn=f16,ffn=f16")
-    ap.add_argument("--f16", action="store_true", help="ar: store weights as F16 (norm/bias/emb stay F32)")
+    ap.add_argument("--f16", action="store_true", help="ar or v2sovits: store large weights as F16")
     ap.add_argument("--q8", action="store_true", help="ar: store attn/ffn as Q8_0")
     ap.add_argument("--version", default=None,
-                    help="v2sovits: v2 | v2pro | v2proplus (sample rate / widths; default v2)")
+                    help="v2sovits: v2 | v2pro | v2proplus (default: infer from checkpoint)")
     ap.add_argument("--self-test", action="store_true", help="re-open the artifact and validate it")
     a = ap.parse_args()
 

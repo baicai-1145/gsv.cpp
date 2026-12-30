@@ -10,7 +10,7 @@
 # so the GGUF carries five groups instead of v5's cond/dit/refcode split:
 #   enc_p.*      text encoder (v2 layout: dual encoder + MRTE)
 #   flow.*       ResidualCouplingBlock (10 layers of WaveNet coupling)
-#   dec.*        HiFi-GAN generator (conv_pre, 4× upsample, resblocks, conv_post, cond)
+#   dec.*        HiFi-GAN generator (conv_pre, 5× upsample, resblocks, conv_post, cond)
 #   ref_enc.*    ReferenceEncoder (spectral convs + temporal + slf_attn + fc)
 #   quantizer.*  VQ codebook used for the reference's global embedding
 #   ssl_proj.*   HuBERT feature -> semantic token projection
@@ -28,11 +28,16 @@ import numpy as np
 import torch
 import gguf
 
+if __package__:
+    from .gsv_checkpoint import load_checkpoint
+else:
+    from gsv_checkpoint import load_checkpoint
+
 # arch metadata per family; the checkpoint itself decides the group shapes
 KNOWN = {
     "v2": {"sample_rate": 32000, "n_layers_flow": 4, "gin_channels": 512, "hidden": 192},
-    "v2pro": {"sample_rate": 32000, "n_layers_flow": 4, "gin_channels": 512, "hidden": 192},
-    "v2proplus": {"sample_rate": 44100, "n_layers_flow": 4, "gin_channels": 512, "hidden": 192},
+    "v2pro": {"sample_rate": 32000, "n_layers_flow": 4, "gin_channels": 1024, "hidden": 192},
+    "v2proplus": {"sample_rate": 32000, "n_layers_flow": 4, "gin_channels": 1024, "hidden": 192},
 }
 
 CONV_SUFFIXES = ("conv_pre.weight", "conv_post.weight", "cond.weight", "weight")
@@ -40,7 +45,7 @@ SKIP_PREFIXES = ("enc_q.",)
 
 
 def load_state(path):
-    obj = torch.load(path, map_location="cpu", weights_only=False)
+    obj = load_checkpoint(path)
     if isinstance(obj, dict):
         for key in ("weight", "state_dict", "model"):
             inner = obj.get(key)
@@ -52,14 +57,28 @@ def load_state(path):
 
 
 def detect_version(sd, override=None):
-    if override:
-        return override
     if not any(k.startswith("flow.flows.") for k in sd):
         raise SystemExit("this checkpoint has no flow.flows.*: not a v2-family SoVITS")
-    # v2 / v2Pro / v2ProPlus share the same key layout, so the family cannot be inferred from
-    # tensor names -- only the sampling rate and a few conditioning widths differ. Default to
-    # v2 (32 kHz) and require --version for the others instead of guessing.
-    return "v2"
+    up = sd.get("dec.ups.0.weight_v")
+    if up is None or up.ndim != 3 or up.shape[2] not in (16, 20):
+        raise SystemExit("unsupported v2 upsampling kernel")
+    version = "v2"
+    if "sv_emb.weight" in sd:
+        version = "v2proplus" if up.shape[2] == 20 else "v2pro"
+        for key, shape in (("sv_emb.weight", (1024, 20480)), ("ge_to512.weight", (512, 1024)),
+                           ("prelu.weight", (1024,)), ("ref_enc.fc.fc.weight", (1024, 128))):
+            if key not in sd or tuple(sd[key].shape) != shape:
+                raise SystemExit(f"missing or incompatible {key} for {version}")
+    elif up.shape[2] != 16:
+        raise SystemExit("expected speaker projection for the 20-tap v2ProPlus decoder")
+    if override and override != version:
+        raise SystemExit(f"--version {override} conflicts with {version} checkpoint shapes")
+    return version
+
+
+def keep_f32(name, ndim):
+    low = name.lower()
+    return ndim == 1 or "norm" in low or low.endswith((".bias", ".weight_g"))
 
 
 def is_conv1d(name, t):
@@ -104,9 +123,7 @@ def main():
             n_conv += 1
         else:
             arr = t.detach().float().contiguous().numpy()
-        low = name.lower()
-        keep_f32 = arr.ndim == 1 or "norm" in low or low.endswith(".bias")
-        if a.f16 and not keep_f32:
+        if a.f16 and not keep_f32(name, arr.ndim):
             arr = arr.astype(np.float16)
             writer.add_tensor(name, arr, raw_dtype=gguf.GGMLQuantizationType.F16)
         else:

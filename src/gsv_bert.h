@@ -2,6 +2,8 @@
 // 只跑 0..n_layer-3 层 (hidden_states[-3] 即第 21 层输出), 输出 [hidden, T] 特征
 // 语义对齐 HF BertLayer (post-LN): x = LN(x + attn); x = LN(x + FFN), FFN 激活 = gelu(erf)
 // 张量布局: 权重 torch [out,in] 直写 = ggml [ne0=in, ne1=out]
+// 可选学生模型输出投影: GGUF 带 bert.proj_w (torch [out, hidden]) 与 bert.proj_b [out] 时,
+// 在前向末尾加 Linear -> 输出维度变 out (hidden() 返回投影后维度, 常规模型不带投影时不变)。
 #pragma once
 
 #include <cstdint>
@@ -20,9 +22,10 @@ public:
     static gsv_bert * load(const std::string & gguf_path, const gsv_bert_cfg & cfg);
     ~gsv_bert();
 
-    int hidden()      const;
+    int hidden()      const;   // 输出特征维度 (有 proj_w 时为投影后的 out, 否则为 BERT hidden)
     int layers_used() const;
     int max_pos()     const;
+    int vocab_size()  const;
 
     // ids: token id 序列 (含 [CLS]/[SEP], 无 padding, T <= max_pos)
     // features: [hidden, T] 行主序 —— 即 hidden_states[-3]（未做去 CLS/SEP 与 word2ph 重复）
@@ -44,6 +47,7 @@ public:
                            std::vector<std::vector<float>> & feats);
 
     // 逐层导出 (调试用): per_layer[0] = embedding+LN, per_layer[k] = 第 k-1 层输出, 共 layers_used+1 项
+    // 逐层导出为投影前的 BERT 隐层 (未应用 bert.proj_w)
     void encode_layers(const int32_t * ids, int T, std::vector<float> & features,
                        std::vector<std::vector<float>> & per_layer);
 

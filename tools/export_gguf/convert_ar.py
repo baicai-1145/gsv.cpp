@@ -15,6 +15,11 @@ import torch
 from safetensors.torch import save_file  # noqa: F401  (备选)
 import gguf  # pip install gguf (llama.cpp 生态)
 
+if __package__:
+    from .gsv_checkpoint import load_checkpoint
+else:
+    from gsv_checkpoint import load_checkpoint
+
 
 def add_tensor(writer, name, tensor, dtype=gguf.GGMLQuantizationType.F32):
     DTYPE = dtype
@@ -40,7 +45,7 @@ def main():
                     help="per-group 类型, 如 attn=q8_0,ffn=q6_k,predict=f16,emb=f16 (组: attn/ffn/predict/emb; 默认 f32)")
     args = ap.parse_args()
 
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    ckpt = load_checkpoint(args.ckpt)
     config = ckpt["config"]
     weight = ckpt["weight"]
     m = config["model"]
@@ -84,9 +89,9 @@ def main():
         if "predict" in low:
             return QT.get(SPEC.get("predict", "f32"), gguf.GGMLQuantizationType.F32)
         if "ffn" in low:
-            return QT.get(SPEC.get("ffn", "f32"), gguf.GGMLQuantizationType.F32)
+            return QT.get(SPEC.get("ffn"), F16)
         if "qkv" in low or "out_w" in low:
-            return QT.get(SPEC.get("attn", "f32"), gguf.GGMLQuantizationType.F32)
+            return QT.get(SPEC.get("attn"), F16)
         return F16
 
     writer = gguf.GGUFWriter(args.out, "gsv.ar")

@@ -38,7 +38,11 @@ struct gsv_rng {
         return s * 0x2545F4914F6CDD1Dull;
     }
     float uniform01() { return (float)((next() >> 40) * (1.0 / 16777216.0)); }  // [0,1)
-    float exponential() { return -logf(1.0f - uniform01()); }                   // 与 torch 的 -log(1-U) 同式
+    float exponential() {
+        const float u = uniform01();
+        // Use the midpoint of the first bin to avoid dividing by -0.
+        return u == 0.f ? 0x1p-25f : -logf(1.0f - u);
+    }
 };
 
 int gsv_argmax_probs_over_q(const float * probs, const float * q, int V);

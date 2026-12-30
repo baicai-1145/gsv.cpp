@@ -73,6 +73,27 @@ int main() {
     CHECK(!path_allowed("C:/data/other/ref.wav"));
     CHECK(!path_allowed("C:/data/modelsX/ref.wav"));
 
+    // A Pro reference can carry the corresponding ERes2NetV2 output.
+    httplib::Request raw;
+    raw.body = "RIFF";
+    const std::string * audio = nullptr, * embedding = nullptr;
+    CHECK(reference_upload(raw, audio, embedding));
+    CHECK(audio == &raw.body && !embedding);
+    httplib::Request form;
+    form.set_header("Content-Type","multipart/form-data; boundary=x");
+    CHECK(!reference_upload(form, audio, embedding));
+    form.files.emplace("wav", httplib::MultipartFormData{"wav","RIFF","ref.wav","audio/wav"});
+    CHECK(reference_upload(form, audio, embedding));
+    CHECK(audio && *audio == "RIFF" && !embedding);
+    auto it = form.files.emplace("sv", httplib::MultipartFormData{"sv","short","ref.wav.sv.f32","application/octet-stream"});
+    CHECK(!reference_upload(form, audio, embedding));
+    it->second.content.assign(20480*4,'\0');
+    CHECK(reference_upload(form, audio, embedding));
+    CHECK(embedding == &it->second.content);
+    const float invalid = NAN;
+    std::memcpy(&it->second.content[0], &invalid, sizeof(invalid));
+    CHECK(!reference_upload(form, audio, embedding));
+
     // authorized
     httplib::Request req;
     g_token.clear();

@@ -9,12 +9,18 @@ void gsv_logits_to_probs(const gsv_sampler_cfg & cfg,
                          float * logits, int V,
                          const int32_t * prev, int n_prev,
                          float * probs) {
-    // 1) repetition penalty
+    if (V <= 0) return;
+    // Reuse the output buffer as scratch until softmax. Preserve in-place callers.
+    std::vector<float> local;
+    if (logits == probs) local.resize(V);
+    float * scratch = local.empty() ? probs : local.data();
+    // 1) Gather from the original row so duplicate IDs get one penalty.
     if (prev != nullptr && n_prev > 0 && cfg.repetition_penalty != 1.0f) {
+        std::copy_n(logits, V, scratch);
         for (int i = 0; i < n_prev; i++) {
             const int t = prev[i];
             if (t < 0 || t >= V) continue;
-            const float s = logits[t];
+            const float s = scratch[t];
             logits[t] = (s < 0.0f) ? s * cfg.repetition_penalty : s / cfg.repetition_penalty;
         }
     }
@@ -47,9 +53,9 @@ void gsv_logits_to_probs(const gsv_sampler_cfg & cfg,
 
     // 4) top_k (pivot = 第 k 大, 用 < 比较 -> 等值保留)
     if (cfg.top_k > 0 && cfg.top_k < V) {
-        std::vector<float> tmp(logits, logits + V);
-        std::nth_element(tmp.begin(), tmp.begin() + (cfg.top_k - 1), tmp.end(), std::greater<float>());
-        const float pivot = tmp[cfg.top_k - 1];
+        std::copy_n(logits, V, scratch);
+        std::nth_element(scratch, scratch + (cfg.top_k - 1), scratch + V, std::greater<float>());
+        const float pivot = scratch[cfg.top_k - 1];
         for (int i = 0; i < V; i++) {
             if (logits[i] < pivot) logits[i] = -INFINITY;
         }
@@ -78,12 +84,21 @@ int gsv_argmax_probs_over_q(const float * probs, const float * q, int V) {
 }
 
 int gsv_sample(const float * probs, int V, gsv_rng & rng, float * q_scratch) {
-    std::vector<float> local;
-    float * q = q_scratch;
-    if (q == nullptr) {
-        local.resize(V);
-        q = local.data();
+    if (q_scratch) {
+        for (int i = 0; i < V; i++) q_scratch[i] = rng.exponential();
+        return gsv_argmax_probs_over_q(probs, q_scratch, V);
     }
-    for (int i = 0; i < V; i++) q[i] = rng.exponential();
-    return gsv_argmax_probs_over_q(probs, q, V);
+    // Top-k leaves most entries at zero. Advance the RNG for every token,
+    // evaluating the logarithm only where it can change the winner.
+    int best = 0;
+    float bv = 0;
+    for (int i = 0; i < V; i++) {
+        if (probs[i] <= 0.f) {
+            rng.next();
+            continue;
+        }
+        const float v = probs[i] / rng.exponential();
+        if (v > bv) { bv = v; best = i; }
+    }
+    return best;
 }
