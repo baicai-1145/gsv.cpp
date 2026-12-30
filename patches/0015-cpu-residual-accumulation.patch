@@ -1,0 +1,145 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index b800c52..ee1c7e7 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -94,7 +94,7 @@ extern "C" {
+     // CPU-only Q8 residual blocks. Allocate and pack this cache in the
+     // same order as above. It is only valid for the tiled convolution.
+     // Keep intermediate tensors in [16, T, C/16] order across layers.
+-#define GGML_CPU_CONV_DIRECT_1D_TILES 4
++#define GGML_CPU_CONV_DIRECT_1D_TILES 5
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(
+         struct ggml_context * ctx, const struct ggml_tensor * w);
+     // Pack from temporary host storage. The shape can be unallocated and
+@@ -103,6 +103,12 @@ extern "C" {
+         struct ggml_tensor * cache, const struct ggml_tensor * shape, const float * data, size_t count);
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(
+         struct ggml_context * ctx, struct ggml_tensor * x);
++    // Interleave groups of sub-pixel phases directly into 16-channel tiles.
++    GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_phase_tiles(
++        struct ggml_context * ctx, struct ggml_tensor ** groups, int count, int width, int channels);
++    // Fuse an existing tiled sum after the final linear residual activation.
++    GGML_BACKEND_API bool ggml_cpu_conv_direct_1d_tile_add(
++        struct ggml_tensor * result, struct ggml_tensor * sum);
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_from_tiles(
+         struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * add);
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tiled(
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+index 7b4ee16..73bed63 100644
+--- a/ggml/src/ggml-cpu/gsv-channel-tiles.h
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -41,6 +41,37 @@ static void reorder(uint32_t * data, int C) {
+     }
+ }
+ 
++GSV_TILE static void interleave(ggml_tensor * dst, int ith, int nth, void *) {
++    const int C = 16*dst->ne[2], T = dst->ne[1];
++    auto * y = (float *)dst->data;
++    const float * rows[10];
++    int pitch[10], phases = 0;
++    for (int j = 0; j < GGML_MAX_SRC && dst->src[j]; ++j) {
++        const auto * src = dst->src[j];
++        for (int o = 0; o < src->ne[1]; o += C) {
++            pitch[phases] = src->nb[1]/sizeof(float);
++            rows[phases] = (const float *)src->data + o*pitch[phases];
++            ++phases;
++        }
++    }
++    const int width = T/phases;
++    for (int c = 16*ith; c < C; c += 16*nth) {
++        for (int t = 0; t < width; t += 16) {
++            const int n = std::min(16,width-t);
++            const __mmask16 m = (1u << n) - 1;
++            for (int p = 0; p < phases; ++p) {
++                __m512 v[16];
++                const auto * x = rows[p] + c*pitch[p] + t;
++#pragma GCC unroll 16
++                for (int j = 0; j < 16; ++j) v[j] = _mm512_maskz_loadu_ps(m, x + j*pitch[p]);
++                transpose(v);
++                for (int j = 0; j < n; ++j)
++                    _mm512_storeu_ps(y + c*T + 16*((t+j)*phases + p),v[j]);
++            }
++        }
++    }
++}
++
+ template <bool REV> GSV_TILE static void permute(ggml_tensor * dst, int ith, int nth, void *) {
+     auto * src = dst->src[0];
+     int T = REV ? dst->ne[0] : src->ne[0], C = REV ? dst->ne[1] : src->ne[1];
+@@ -224,7 +255,7 @@ GSV_TILE static __attribute__((noinline)) void calc(const uint32_t * xp, const u
+ template <int V, int H>
+ GSV_TILE static void run(const ggml_compute_params * params, const float * x, const float * b, const float * res,
+                          float * out, int T, int C, int K, int dil, float slope, float in_slope,
+-                         const uint32_t * cache, int origin) {
++                         const uint32_t * cache, int origin, const float * sum) {
+     const int strip = C >= 320 ? 8 : C >= 128 ? 2 : 4;
+     int S = packed_stride(C, true);
+     int M = 33 - K, shift = origin % (M * dil);
+@@ -258,6 +289,7 @@ GSV_TILE static void run(const ggml_compute_params * params, const float * x, co
+                                 if (t < 0 || t >= T) continue;
+                                 auto a = (k ? y[h][l][i / 2].i : y[h][l][i / 2].r) + z;
+                                 if (res) a += _mm512_loadu_ps(res + c * T + t * 16);
++                                if (sum) a += _mm512_loadu_ps(sum + c * T + t * 16);
+                                 _mm512_storeu_ps(out + c * T + t * 16, gsv_input(a, 1.f, slope));
+                             }
+                         }
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index bef2db5..b7497ac 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11958,6 +11958,45 @@ ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(ggml_context * ctx, ggml_tensor *
+ #endif
+ }
+ 
++ggml_tensor * ggml_cpu_conv_direct_1d_phase_tiles(
++        ggml_context * ctx, ggml_tensor ** groups, int count, int width, int channels) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!ctx || !groups || count < 1 || count > GGML_MAX_SRC || width < 1 || width > 2097152 ||
++        !gsv_channel_tiles::width(channels) || !gsv_bf16_available() || !__builtin_cpu_supports("avx512vnni"))
++        return nullptr;
++    int phases = 0;
++    for (int j = 0; j < count; ++j) {
++        const auto * x = groups[j];
++        if (!x || x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || x->ne[0] < width ||
++            x->ne[1] <= 0 || x->ne[1]%channels || x->ne[1]/channels > 10-phases ||
++            x->nb[0] != sizeof(float) || x->nb[1]%sizeof(float) ||
++            x->nb[1]/sizeof(float) > INT32_MAX/x->ne[1]) return nullptr;
++        phases += x->ne[1]/channels;
++    }
++    if (phases*width < 2048 || phases*width > 2097152) return nullptr;
++    return ggml_custom_4d(ctx, GGML_TYPE_F32, 16, phases*width, channels/16, 1, groups, count,
++                          gsv_channel_tiles::interleave, GGML_N_TASKS_MAX, nullptr);
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(groups); GGML_UNUSED(count); GGML_UNUSED(width); GGML_UNUSED(channels);
++    return nullptr;
++#endif
++}
++
++bool ggml_cpu_conv_direct_1d_tile_add(ggml_tensor * result, ggml_tensor * sum) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!gsv_tile_input(result) || !gsv_tile_input(sum) || !ggml_are_same_shape(result,sum) ||
++        result == sum || result->op != GGML_OP_RESHAPE) return false;
++    auto * op = result->src[0];
++    if (!op || op->op != GGML_OP_CONV_DIRECT_1D || op->src[4] ||
++        ggml_get_op_params_i32(op,9) < 7 || ggml_get_op_params_i32(op,2) != 0) return false;
++    op->src[4] = sum;
++    return true;
++#else
++    GGML_UNUSED(result); GGML_UNUSED(sum);
++    return false;
++#endif
++}
++
+ ggml_tensor * ggml_cpu_conv_direct_1d_from_tiles(ggml_context * ctx, ggml_tensor * x, ggml_tensor * add) {
+ #ifdef GSV_HAS_BF16_TIME
+     if (!ctx || !gsv_tile_input(x) || !gsv_bf16_available() || !__builtin_cpu_supports("avx512vnni")) return nullptr;
+@@ -12054,7 +12093,8 @@ void ggml_compute_forward_conv_direct_1d(
+         }
+         auto run = IC == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
+         run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
+-            (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8));
++            (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8),
++            dst->src[4] ? (const float *)dst->src[4]->data : nullptr);
+         return;
+     }
+ #else

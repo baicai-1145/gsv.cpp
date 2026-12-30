@@ -1,0 +1,330 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index d1d22f9..b800c52 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -94,7 +94,7 @@ extern "C" {
+     // CPU-only Q8 residual blocks. Allocate and pack this cache in the
+     // same order as above. It is only valid for the tiled convolution.
+     // Keep intermediate tensors in [16, T, C/16] order across layers.
+-#define GGML_CPU_CONV_DIRECT_1D_TILES 3
++#define GGML_CPU_CONV_DIRECT_1D_TILES 4
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(
+         struct ggml_context * ctx, const struct ggml_tensor * w);
+     // Pack from temporary host storage. The shape can be unallocated and
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+index 09cb185..7b4ee16 100644
+--- a/ggml/src/ggml-cpu/gsv-channel-tiles.h
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -15,11 +15,16 @@ constexpr int rows(int c) { return outputs(c) / OB; }
+ constexpr bool width(int64_t c) { return c >= 32 && c <= 384 && (c % 32 == 0 || c == 48); }
+ 
+ static bool supported(const ggml_tensor * w) {
+-    return w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && (w->ne[0] == 7 || w->ne[0] == 11) &&
++    return w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
++           (w->ne[0] == 7 || w->ne[0] == 11 || (w->ne[0] == 3 && w->ne[1] >= 96)) &&
+            w->ne[1] == w->ne[2] && w->ne[3] == 1 && width(w->ne[1]) &&
+            gsv_bf16_available() && __builtin_cpu_supports("avx512vnni");
+ }
+ 
++static size_t cache_width(int c, int k) {
++    return k == 3 ? gsv_win::F * (c/4 + 2) * outputs(c) : packed_stride(c,true) * rows(c);
++}
++
+ // Cache rows differ from the standard layout by shape as well as order.
+ // Put one group of output channels for a given set of input bytes together.
+ static void reorder(uint32_t * data, int C) {
+@@ -111,11 +116,11 @@ GSV_TILE static __attribute__((noinline)) void pack(const float * x, int T, int
+ 
+ // DC and Nyquist stay in BF16. Each other row shrinks in place to
+ // C signed bytes (biased by 128 for dpbusd) and one FP32 scale.
+-GSV_TILE static __attribute__((noinline)) void quant(uint32_t * xp, int C, int n) {
+-    for (int f = 3; f < NF; ++f)
++GSV_TILE static __attribute__((noinline)) void quant(uint32_t * xp, int C, int n, int first = 3, int count = NF) {
++    for (int f = first; f < count; ++f)
+         for (int j = 0; j < n; ++j) {
+             auto * src = xp + (f * n + j) * C / 2;
+-            auto * dst = xp + 3 * n * (C / 2) + ((f - 3) * n + j) * (C / 4 + 1);
++            auto * dst = xp + first * n * (C / 2) + ((f - first) * n + j) * (C / 4 + 1);
+             auto u = _mm256_setzero_si256();
+             for (int i = 0; i < C; i += 16) {
+                 auto a = _mm256_loadu_si256((const __m256i *)(src + i / 2));
+@@ -262,6 +267,100 @@ GSV_TILE static void run(const ggml_compute_params * params, const float * x, co
+     }
+ }
+ 
++// The same F(4,3) transform as gsv_win, with channels in vector lanes.
++// Store groups of four weights in the order consumed by dot8n.
++GSV_TILE static void win_weights(const float * w, uint32_t * dst, int C) {
++    constexpr int F = gsv_win::F, width = 32;
++    std::vector<uint32_t> tmp(F * C * OB / 2);
++    for (int o = 0; o < C; o += OB) {
++        gsv_win::pack_w<OB>(w + o*C*3, C, tmp.data());
++        for (int f = 0; f < F; ++f) {
++            auto * p = tmp.data() + f * C * OB / 2;
++            q_w(p, C);
++            auto * row = dst + (o/width * F + f) * (C/4 + 2) * width + o%width;
++            for (int j = 0; j < C/4 + 2; ++j)
++                memcpy(row + j*width, p + j*OB, OB*sizeof(uint32_t));
++        }
++    }
++}
++
++GSV_TILE static __attribute__((noinline)) void win_pack(const float * x, int T, int C, int d, int start,
++                                                        int n, float slope, uint32_t * panel) {
++    constexpr int F = gsv_win::F;
++    for (int c = 0; c < C; c += 16) {
++        const auto * src = x + c*T;
++        for (int i = 0; i < n; ++i) {
++            const int pos = start + 4*i;
++            __m512 v[F];
++            if (pos >= d && pos + 4*d < T) {
++                for (int j = 0; j < F; ++j)
++                    v[j] = gsv_input(_mm512_loadu_ps(src + (pos + (j-1)*d)*16), 1.f, slope);
++            } else {
++                for (int j = 0; j < F; ++j) {
++                    int t = pos + (j-1)*d;
++                    v[j] = t >= 0 && t < T ? gsv_input(_mm512_loadu_ps(src + t*16), 1.f, slope)
++                                            : _mm512_setzero_ps();
++                }
++            }
++            gsv_win::input_transform(v);
++            for (int f = 0; f < F; ++f)
++                _mm256_storeu_si256((__m256i *)(panel + ((f*n + i)*C + c)/2), (__m256i)_mm512_cvtneps_pbh(v[f]));
++        }
++    }
++}
++
++template<int H>
++GSV_TILE static __attribute__((noinline)) void win_emit(const uint32_t * panel, const uint32_t * wp,
++        int C, int n, int i, const float * b, const float * res, float * out, int T, int pos, int d, float slope) {
++    constexpr int F = gsv_win::F, V = 2;
++    __m512 u[F][V][H];
++    for (int f = 0; f < F; ++f)
++        dot8n<V,H>(panel + (f*n + i)*(C/4 + 1), wp + f*(C/4 + 2)*V*16, C, u[f]);
++    for (int o = 0; o < V; ++o) {
++        const auto z = b ? _mm512_loadu_ps(b + o*16) : _mm512_setzero_ps();
++        for (int t = 0; t < H; ++t) {
++            __m512 m[F], a[4];
++            for (int f = 0; f < F; ++f) m[f] = u[f][o][t];
++            gsv_win::output_transform(m, a);
++            // Since d is odd the four outputs cover distinct residues modulo 4.
++            for (int j = 0; j < 4; ++j) {
++                int q = pos + 4*t + j*d;
++                if (q < 0 || q >= T) continue;
++                int off = (o*T + q)*16;
++                auto v = a[j] + z;
++                if (res) v += _mm512_loadu_ps(res + off);
++                _mm512_storeu_ps(out + off, gsv_input(v, 1.f, slope));
++            }
++        }
++    }
++}
++
++GSV_TILE static void win_run(const ggml_compute_params * params, const float * x, const float * b, const float * res,
++                             float * out, int T, int C, int d, float slope, float in_slope,
++                             const uint32_t * cache, int origin) {
++    constexpr int H = 6, F = gsv_win::F;
++    const int shift = (d - 1)*3 + origin%4;
++    const int blocks = (T + shift + H*4 - 1)/(H*4);
++    const size_t words = H * F * (C/2);
++    const size_t capacity = params->wsize / sizeof(uint32_t) / words;
++    GGML_ASSERT(capacity > 0);
++    int workers = std::min<size_t>(capacity, std::min(blocks, params->nth));
++    if (params->ith >= workers) return;
++    const int batch = std::min<size_t>(32, capacity / workers);
++    auto * panel = (uint32_t *)params->wdata + words * batch * params->ith;
++    const int first = blocks * params->ith / workers, limit = blocks * (params->ith + 1) / workers;
++    for (int start = first; start < limit; start += batch) {
++        int n = H * std::min(batch, limit - start);
++        int pos = 4*start*H - shift;
++        win_pack(x, T, C, d, pos, n, in_slope, panel);
++        quant(panel, C, n, 0, F);
++        for (int o = 0; o < C; o += 32)
++            for (int i = 0; i < n; i += H)
++                win_emit<H>(panel, cache + o*F*(C/4 + 2), C, n, i, b ? b+o : nullptr, res ? res+o*T : nullptr,
++                            out + o*T, T, pos + 4*i, d, slope);
++    }
++}
++
+ #undef GSV_TILE
+ } // namespace gsv_channel_tiles
+ #endif
+diff --git a/ggml/src/ggml-cpu/gsv-winograd.h b/ggml/src/ggml-cpu/gsv-winograd.h
+index 6554c25..c5c0c33 100644
+--- a/ggml/src/ggml-cpu/gsv-winograd.h
++++ b/ggml/src/ggml-cpu/gsv-winograd.h
+@@ -40,6 +40,21 @@ GSV_WIN static inline __m512 rotate(__m512 (&a)[4]) {
+     return _mm512_permutexvar_ps(_mm512_load_si512(indices.data()),a[k]);
+ }
+ 
++GSV_WIN static inline void input_transform(__m512 (&v)[F]) {
++    const auto aq=_mm512_set1_ps(aa), bq=_mm512_set1_ps(bb);
++    const auto sum=_mm512_set1_ps(aa+bb);
++    auto even_a=_mm512_fnmadd_ps(bq,v[2],v[4]);
++    auto odd_a=_mm512_fnmadd_ps(bq,v[1],v[3]);
++    auto even_b=_mm512_fnmadd_ps(aq,v[2],v[4]);
++    auto odd_b=_mm512_fnmadd_ps(aq,v[1],v[3]);
++    v[0]=_mm512_fnmadd_ps(sum,v[2],_mm512_add_ps(v[0],v[4]));
++    v[5]=_mm512_fnmadd_ps(sum,v[3],_mm512_add_ps(v[1],v[5]));
++    v[1]=_mm512_fmadd_ps(_mm512_set1_ps(pa),odd_a,even_a);
++    v[2]=_mm512_fnmadd_ps(_mm512_set1_ps(pa),odd_a,even_a);
++    v[3]=_mm512_fmadd_ps(_mm512_set1_ps(pb),odd_b,even_b);
++    v[4]=_mm512_fnmadd_ps(_mm512_set1_ps(pb),odd_b,even_b);
++}
++
+ template<int D>
+ GSV_WIN static inline void transform(const float * s,int T,int pos,float slope,__m512 (&v)[F]) {
+     // Odd d permutes the four output residue classes modulo four.
+@@ -66,18 +81,7 @@ GSV_WIN static inline void transform(const float * s,int T,int pos,float slope,_
+             v[j]=gsv_input(_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,ix,s,4),1,slope);
+         }
+     }
+-    const auto aq=_mm512_set1_ps(aa), bq=_mm512_set1_ps(bb);
+-    const auto sum=_mm512_set1_ps(aa+bb);
+-    auto even_a=_mm512_fnmadd_ps(bq,v[2],v[4]);
+-    auto odd_a=_mm512_fnmadd_ps(bq,v[1],v[3]);
+-    auto even_b=_mm512_fnmadd_ps(aq,v[2],v[4]);
+-    auto odd_b=_mm512_fnmadd_ps(aq,v[1],v[3]);
+-    v[0]=_mm512_fnmadd_ps(sum,v[2],_mm512_add_ps(v[0],v[4]));
+-    v[5]=_mm512_fnmadd_ps(sum,v[3],_mm512_add_ps(v[1],v[5]));
+-    v[1]=_mm512_fmadd_ps(_mm512_set1_ps(pa),odd_a,even_a);
+-    v[2]=_mm512_fnmadd_ps(_mm512_set1_ps(pa),odd_a,even_a);
+-    v[3]=_mm512_fmadd_ps(_mm512_set1_ps(pb),odd_b,even_b);
+-    v[4]=_mm512_fnmadd_ps(_mm512_set1_ps(pb),odd_b,even_b);
++    input_transform(v);
+ }
+ template<int D,int TV>
+ GSV_WIN static void pack_x(const float * x,int T,int C,int blocks,int c0,float slope,uint32_t * xp,int origin,int shift) {
+@@ -121,15 +125,19 @@ GSV_WIN static void pack_w(const float * w,int C,uint32_t * wp) {
+     }
+ }
+ 
+-template<int D>
+-GSV_WIN static inline void store(const __m512 * m,const float * r,float * y,int T,int pos,__m512 b,float slope) {
+-    __m512 a[4],z[4];
++GSV_WIN static inline void output_transform(const __m512 * m,__m512 (&a)[4]) {
+     auto s=_mm512_add_ps(m[1],m[2]),q=_mm512_sub_ps(m[1],m[2]);
+     auto l=_mm512_add_ps(m[3],m[4]), h=_mm512_sub_ps(m[3],m[4]);
+     a[0]=_mm512_add_ps(m[0],_mm512_add_ps(s,l));
+     a[1]=_mm512_fmadd_ps(_mm512_set1_ps(pb),h,_mm512_mul_ps(_mm512_set1_ps(pa),q));
+     a[2]=_mm512_fmadd_ps(_mm512_set1_ps(bb),l,_mm512_mul_ps(_mm512_set1_ps(aa),s));
+     a[3]=_mm512_add_ps(m[5],_mm512_fmadd_ps(_mm512_set1_ps(pb*bb),h,_mm512_mul_ps(_mm512_set1_ps(pa*aa),q)));
++}
++
++template<int D>
++GSV_WIN static inline void store(const __m512 * m,const float * r,float * y,int T,int pos,__m512 b,float slope) {
++    __m512 a[4],z[4];
++    output_transform(m,a);
+     auto v0=rotate<D,0>(a),v1=rotate<D,1>(a),v2=rotate<D,2>(a),v3=rotate<D,3>(a);
+     auto a0=_mm512_unpacklo_ps(v0,v1),a1=_mm512_unpackhi_ps(v0,v1);
+     auto a2=_mm512_unpacklo_ps(v2,v3),a3=_mm512_unpackhi_ps(v2,v3);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 2cc8ff9..bef2db5 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11798,8 +11798,8 @@ static void gsv_time_conv(const float * x, const float * w, const float * bias,
+ 
+ #include "gsv-bf16-time.h"
+ #include "gsv-fftbf.h"
+-#include "gsv-channel-tiles.h"
+ #include "gsv-winograd.h"
++#include "gsv-channel-tiles.h"
+ #include "gsv-phase.h"
+ #include "gsv-narrow.h"
+ 
+@@ -11835,9 +11835,9 @@ static bool gsv_cache_shape(const ggml_tensor * cache, int c, bool quantize) {
+            cache->ne[1] == c/gsv_fft::OB && cache->ne[2] == 1 && cache->ne[3] == 1;
+ }
+ 
+-static bool gsv_tile_cache_shape(const ggml_tensor * cache, int c) {
++static bool gsv_tile_cache_shape(const ggml_tensor * cache, int c, int k) {
+     return cache && cache->type == GGML_TYPE_I32 && ggml_is_contiguous(cache) &&
+-           cache->ne[0] == (int64_t)gsv_fft::packed_stride(c,true)*gsv_channel_tiles::rows(c) &&
++           cache->ne[0] == (int64_t)gsv_channel_tiles::cache_width(c,k) &&
+            cache->ne[1] == c/gsv_channel_tiles::outputs(c) && cache->ne[2] == 1 && cache->ne[3] == 1;
+ }
+ #endif
+@@ -11862,7 +11862,9 @@ struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(ggml_context * ctx, cons
+ #ifdef GSV_HAS_BF16_TIME
+     if (ctx && gsv_channel_tiles::supported(w)) {
+         const int c = (int)w->ne[1];
+-        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, gsv_fft::packed_stride(c, true)*gsv_channel_tiles::rows(c),
++        const char * mode = getenv("GSV_V2_FILTERS");
++        if (w->ne[0] == 3 && (!mode || strcmp(mode,"q8-fast") != 0)) return nullptr;
++        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, gsv_channel_tiles::cache_width(c,(int)w->ne[0]),
+                                          c/gsv_channel_tiles::outputs(c));
+         const gsv_filter_id id{(uintptr_t)w, 0, (int)w->ne[0]};
+         memcpy(cache->op_params, &id, sizeof(id));
+@@ -11881,9 +11883,14 @@ bool ggml_cpu_conv_direct_1d_pack_tiles(ggml_tensor * cache, const ggml_tensor *
+         !gsv_channel_tiles::supported(shape) || count != (size_t)ggml_nelements(shape) ||
+         (cache->buffer && !ggml_backend_buffer_is_host(cache->buffer))) return false;
+     const int c = (int)shape->ne[1];
+-    if (!gsv_tile_cache_shape(cache,c)) return false;
+-    gsv_fft::prepare(data,(uint32_t *)cache->data,c,(int)shape->ne[0],true);
+-    gsv_channel_tiles::reorder((uint32_t *)cache->data,c);
++    const int k = (int)shape->ne[0];
++    if (!gsv_tile_cache_shape(cache,c,k)) return false;
++    if (k == 3) {
++        gsv_channel_tiles::win_weights(data,(uint32_t *)cache->data,c);
++    } else {
++        gsv_fft::prepare(data,(uint32_t *)cache->data,c,k,true);
++        gsv_channel_tiles::reorder((uint32_t *)cache->data,c);
++    }
+     const gsv_filter_id id{(uintptr_t)shape,(uintptr_t)cache->data,(int)shape->ne[0],true};
+     memcpy(cache->op_params,&id,sizeof(id));
+     return true;
+@@ -11895,17 +11902,18 @@ bool ggml_cpu_conv_direct_1d_pack_tiles(ggml_tensor * cache, const ggml_tensor *
+ 
+ bool ggml_cpu_conv_direct_1d_pack(ggml_tensor * cache, const ggml_tensor * w) {
+ #ifdef GSV_HAS_BF16_TIME
+-    if (!gsv_cached_filter(cache,w,false) || !cache->data || !w->data || !gsv_can_cache(w,false) ||
++    if (!gsv_cached_filter(cache,w,false) || !cache->data || !w->data ||
++        (!gsv_can_cache(w,false) && !gsv_channel_tiles::supported(w)) ||
+         (w->buffer && !ggml_backend_buffer_is_host(w->buffer)) ||
+         (cache->buffer && !ggml_backend_buffer_is_host(cache->buffer))) return false;
+     const int c = (int)w->ne[1];
+-    const bool tiled = gsv_tile_cache_shape(cache,c);
++    const bool tiled = gsv_tile_cache_shape(cache,c,(int)w->ne[0]);
+     const bool quantize = gsv_cache_shape(cache,c,true);
+     if (tiled) {
+         if (!ggml_cpu_conv_direct_1d_pack_tiles(cache,w,(const float *)w->data,(size_t)ggml_nelements(w)))
+             return false;
+     } else {
+-        if (!(quantize ? gsv_can_cache(w,true) : gsv_cache_shape(cache,c,false))) return false;
++        if (!gsv_can_cache(w,quantize) || !gsv_cache_shape(cache,c,quantize)) return false;
+         gsv_fft::prepare((const float *)w->data,(uint32_t *)cache->data,c,(int)w->ne[0],quantize);
+     }
+     const gsv_filter_id id{(uintptr_t)w,(uintptr_t)w->data,(int)w->ne[0]};
+@@ -11921,7 +11929,8 @@ void ggml_cpu_conv_direct_1d_use_cache(ggml_tensor * conv, ggml_tensor * cache)
+     GGML_ASSERT(conv && conv->op == GGML_OP_CONV_DIRECT_1D);
+     conv->src[4] = nullptr;
+ #ifdef GSV_HAS_BF16_TIME
+-    if (gsv_cached_filter(cache,conv->src[0],true) && !gsv_tile_cache_shape(cache,(int)conv->src[0]->ne[1]))
++    if (gsv_cached_filter(cache,conv->src[0],true) &&
++        !gsv_tile_cache_shape(cache,(int)conv->src[0]->ne[1],(int)conv->src[0]->ne[0]))
+         conv->src[4] = cache;
+ #else
+     GGML_UNUSED(cache);
+@@ -11969,7 +11978,7 @@ ggml_tensor * ggml_cpu_conv_direct_1d_tiled(
+         int dilation, float slope, float in_slope) {
+ #ifdef GSV_HAS_BF16_TIME
+     if (!ctx || !gsv_channel_tiles::supported(w) || !gsv_tile_input(x) || x->ne[2]*16 != w->ne[1] ||
+-        !gsv_cached_filter(cache,w,true) || !cache->data || !gsv_tile_cache_shape(cache,(int)w->ne[1]) ||
++        !gsv_cached_filter(cache,w,true) || !cache->data || !gsv_tile_cache_shape(cache,(int)w->ne[1],(int)w->ne[0]) ||
+         (dilation != 1 && dilation != 3 && dilation != 5) || slope < 0.f || in_slope < 0.f) return nullptr;
+     if (res && (!gsv_tile_input(res) || !ggml_are_same_shape(x,res))) return nullptr;
+     if (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+@@ -12037,7 +12046,12 @@ void ggml_compute_forward_conv_direct_1d(
+           float * o_data = (float *) dst->data;
+ #ifdef GSV_HAS_BF16_TIME
+     if (tile_kernel) {
+-        GGML_ASSERT(gsv_tile_cache_shape(w,(int)IC));
++        GGML_ASSERT(gsv_tile_cache_shape(w,(int)IC,tile_kernel));
++        if (tile_kernel == 3) {
++            gsv_channel_tiles::win_run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,dil,slope,in_slope,
++                                       (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8));
++            return;
++        }
+         auto run = IC == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
+         run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
+             (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8));

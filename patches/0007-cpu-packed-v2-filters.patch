@@ -1,0 +1,433 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index dc6453c..03f9a93 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -78,6 +78,19 @@ extern "C" {
+     //
+ 
+     // x86
++    // Optional cache for a constant, dense F32 conv_direct_1d filter.
++    // Allocate before backend allocation, pack after the host weight is ready,
++    // then attach to a convolution before constructing the graph. The original
++    // filter and its data must stay immutable and alive as long as the cache.
++    // Unsupported shapes return NULL. Missing or mismatched caches are ignored.
++#define GGML_CPU_CONV_DIRECT_1D_CACHE 1
++    GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_cache(
++        struct ggml_context * ctx, const struct ggml_tensor * w, bool quantize);
++    GGML_BACKEND_API bool ggml_cpu_conv_direct_1d_pack(
++        struct ggml_tensor * cache, const struct ggml_tensor * w);
++    GGML_BACKEND_API void ggml_cpu_conv_direct_1d_use_cache(
++        struct ggml_tensor * conv, struct ggml_tensor * cache);
++
+     GGML_BACKEND_API int ggml_cpu_has_sse3       (void);
+     GGML_BACKEND_API int ggml_cpu_has_ssse3      (void);
+     GGML_BACKEND_API int ggml_cpu_has_avx        (void);
+diff --git a/ggml/src/ggml-cpu/gsv-fft-int8.h b/ggml/src/ggml-cpu/gsv-fft-int8.h
+new file mode 100644
+index 0000000..6230cde
+--- /dev/null
++++ b/ggml/src/ggml-cpu/gsv-fft-int8.h
+@@ -0,0 +1,98 @@
++// BF16 spectral storage to 8-bit VNNI vectors. One scale per spectrum
++// component, per input window and output channel. Keep DC/Nyquist in BF16.
++#define GSV_FFT_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,avx512vnni")))
++// The first group stores the real DC and Nyquist bins. Each later
++// component has C signed bytes, one zero point correction and one
++// FP32 scale for each of the four output channels.
++constexpr int first_q=3;
++static inline size_t packed_stride(int C,bool q8) {
++    return q8 ? size_t(first_q)*(C/2)*OB + (NF-first_q)*(C+2*OB)
++              : size_t(NF)*(C/2)*OB;
++}
++// Each dword holds two BF16 values with their signs already removed.
++GSV_FFT static inline __m512 max_abs_pair(__m512i x) {
++    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_max_epu16(
++        _mm512_srli_epi32(x,16),x),16));
++}
++GSV_FFT static inline __m512i quant2(__m512i x,__m512 scale) {
++    const auto low=_mm512_castsi512_ps(_mm512_slli_epi32(x,16));
++    const auto high=_mm512_castsi512_ps(_mm512_and_si512(x,_mm512_set1_epi32(0xffff0000u)));
++    auto a=_mm512_cvtps_epi32(_mm512_mul_ps(low,scale));
++    auto b=_mm512_cvtps_epi32(_mm512_mul_ps(high,scale));
++    return _mm512_or_si512(_mm512_and_si512(a,_mm512_set1_epi32(255)),
++        _mm512_slli_epi32(_mm512_and_si512(b,_mm512_set1_epi32(255)),8));
++}
++GSV_FFT static inline __m512 safe_inv(__m512 max) {
++    return _mm512_div_ps(_mm512_set1_ps(127.f),_mm512_max_ps(max,_mm512_set1_ps(1e-30f)));
++}
++GSV_FFT static __attribute__((noinline)) void q_x(uint32_t * src,int C) {
++    __m512i mx[TV]={};
++    const auto sign=_mm512_set1_epi32(0x7fff7fff);
++    for(int i=0;i<C/2;i++) {
++        #pragma GCC unroll 4
++        for(int t=0;t<TV;++t) {
++            const auto v=_mm512_loadu_si512(src+i*W+t*16);
++            mx[t]=_mm512_max_epu16(mx[t],_mm512_and_si512(sign,v));
++        }
++    }
++    __m512 scale[TV];
++    for(int t=0;t<TV;++t)scale[t]=safe_inv(max_abs_pair(mx[t]));
++    for(int i=0;i<C/4;i++) {
++        #pragma GCC unroll 4
++        for(int t=0;t<TV;++t) {
++            auto a=quant2(_mm512_loadu_si512(src+i*2*W+t*16),scale[t]);
++            auto b=quant2(_mm512_loadu_si512(src+i*2*W+W+t*16),scale[t]);
++            const auto q=_mm512_or_si512(a,_mm512_slli_epi32(b,16));
++            _mm512_storeu_si512(src+i*W+t*16,_mm512_xor_si512(_mm512_set1_epi8(-128),q));
++        }
++    }
++    for(int t=0;t<TV;++t)_mm512_storeu_si512(src+C/4*W+t*16,
++        _mm512_castps_si512(_mm512_mul_ps(max_abs_pair(mx[t]),_mm512_set1_ps(1.f/127))));
++}
++GSV_FFT_VNNI static __attribute__((noinline)) void q_w(uint32_t * src,int C) {
++    static_assert(OB==4, "weight tile width");
++    const auto mask=_mm512_set1_epi32(0x7fff7fff);
++    auto mx=_mm512_setzero_si512();
++    for(int i=0;i<C/2;i+=4)
++        mx=_mm512_max_epu16(mx,_mm512_and_si512(mask,_mm512_loadu_si512(src+i*4)));
++    mx=_mm512_max_epu16(mx,_mm512_shuffle_i32x4(mx,mx,0x4e));
++    mx=_mm512_max_epu16(mx,_mm512_shuffle_i32x4(mx,mx,0xb1));
++    auto scale=safe_inv(max_abs_pair(mx));
++    auto sum=_mm512_setzero_si512();
++    for(int i=0;i<C/4;i+=4) {
++        const auto a=quant2(_mm512_loadu_si512(src+i*8),scale);
++        const auto b=quant2(_mm512_loadu_si512(src+i*8+16),scale);
++        const auto q=_mm512_permutex2var_epi16(a,_mm512_setr_epi32(
++           0x80000,0xa0002,0xc0004,0xe0006,0x180010,0x1a0012,0x1c0014,0x1e0016,
++           0x280020,0x2a0022,0x2c0024,0x2e0026,0x380030,0x3a0032,0x3c0034,0x3e0036),b);
++        _mm512_storeu_si512(src+i*4,q);
++        sum=_mm512_dpbusd_epi32(sum,_mm512_set1_epi8(-128),q);
++    }
++    sum=_mm512_add_epi32(sum,_mm512_shuffle_i32x4(sum,sum,0x4e));
++    sum=_mm512_add_epi32(sum,_mm512_shuffle_i32x4(sum,sum,0xb1));
++    _mm_storeu_si128((__m128i *)(src+C),_mm512_castsi512_si128(_mm512_sub_epi32(_mm512_setzero_si512(),sum)));
++    _mm_storeu_si128((__m128i *)(src+C+4),_mm512_castsi512_si128(_mm512_castps_si512(_mm512_mul_ps(max_abs_pair(mx),_mm512_set1_ps(1.f/127)))));
++}
++GSV_FFT_VNNI static inline void dot8(const uint32_t * xq,const uint32_t * wq,int C,__m512 (&p)[OB][TV]) {
++    __m512i acc[OB][TV];
++    for(int o=0;o<OB;++o)for(int t=0;t<TV;++t)acc[o][t]=_mm512_set1_epi32(wq[C+o]);
++    for(int c=0;c<C/4;++c) {
++        __m512i x[TV];
++        #pragma GCC unroll 4
++        for(int t=0;t<TV;++t)x[t]=_mm512_loadu_si512(xq+c*W+t*16);
++        #pragma GCC unroll 4
++        for(int o=0;o<OB;++o) {
++            auto w=_mm512_set1_epi32(wq[c*OB+o]);
++            #pragma GCC unroll 4
++            for(int t=0;t<TV;++t)acc[o][t]=_mm512_dpbusd_epi32(acc[o][t],x[t],w);
++        }
++    }
++    for(int o=0;o<OB;++o) {
++        const auto s=_mm512_castsi512_ps(_mm512_set1_epi32(wq[C+4+o]));
++        for(int t=0;t<TV;++t) {
++            const auto v=_mm512_castsi512_ps(_mm512_loadu_si512(xq+C/4*W+16*t));
++            p[o][t]=_mm512_mul_ps(_mm512_cvtepi32_ps(acc[o][t]),_mm512_mul_ps(s,v));
++        }
++    }
++}
++#undef GSV_FFT_VNNI
+diff --git a/ggml/src/ggml-cpu/gsv-fftbf.h b/ggml/src/ggml-cpu/gsv-fftbf.h
+index e244ae3..d32ed83 100644
+--- a/ggml/src/ggml-cpu/gsv-fftbf.h
++++ b/ggml/src/ggml-cpu/gsv-fftbf.h
+@@ -260,6 +260,9 @@ GSV_FFT static void weight(const float * w,uint32_t * wp,int C,int K,int o0,cons
+     }
+ }
+ 
++#include "gsv-fft-int8.h"
++
++template<bool Q8>
+ GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uint32_t * wp,int group,int C,
+                                                         complex_vec (&y)[OB][TV][16]) {
+     for(int f=0;f<16;++f) {
+@@ -268,6 +271,12 @@ GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uin
+         for(int j=0;j<3;++j) {
+             __m512 sum[OB][TV]={};
+             const uint32_t * xq=xp+(group*NF+3*f+j)*(C/2)*TV*16;
++            if constexpr (Q8) {
++                if (f!=0) {
++                    dot8(xq,wp+first_q*(C/2)*OB+(3*f+j-first_q)*(C+2*OB),C,p[j]);
++                    continue;
++                }
++            }
+             const uint32_t * wq=wp+(3*f+j)*(C/2)*OB;
+             for(int c=0;c<C;c+=2,xq+=TV*16,wq+=OB) {
+                 __m512bh x[TV];
+@@ -294,14 +303,14 @@ GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uin
+ 
+     for(int o=0;o<OB;++o)for(int t=0;t<TV;++t)inverse(y[o][t]);
+ }
+-template<int D>
++template<int D,bool Q8>
+ GSV_FFT static __attribute__((noinline)) void emit(const uint32_t * xp,const uint32_t * wp,const index_block * map,
+                                   const float * bias,const float * res,float * out,
+                                   int T,int C,int K,int dil,float slope,int g,int oc0) {
+     const int M=33-K;
+     complex_vec y[OB][TV][16];
+     if constexpr(D==0) {
+-        calc(xp,wp,g,C,y);
++        calc<Q8>(xp,wp,g,C,y);
+         for(int o=0;o<OB;++o) {
+             auto z=_mm512_set1_ps(bias?bias[oc0+o]:0.f);
+             auto * r=res?res+(oc0+o)*T:nullptr;
+@@ -326,7 +335,7 @@ GSV_FFT static __attribute__((noinline)) void emit(const uint32_t * xp,const uin
+     } else {
+         __m512 flat[OB][TV][32*D];
+         for(int p=0;p<D;++p) {
+-            calc(xp,wp,g+p,C,y);
++            calc<Q8>(xp,wp,g+p,C,y);
+             for(int o=0;o<OB;++o)for(int t=0;t<TV;++t) {
+                 for(int j=0;j<16;++j) {
+                     flat[o][t][2*j*D+p]=y[o][t][j].r;
+@@ -356,33 +365,63 @@ GSV_FFT static __attribute__((noinline)) void emit(const uint32_t * xp,const uin
+         }
+     }
+ }
++static inline void twiddles(float * mat,int K) {
++    for(int k=0;k<K;++k)for(int f=0;f<16;++f) {
++        const int a=f*k%32;
++        mat[k*32+f]=co[a>16?32-a:a]/16;
++        mat[k*32+16+f]=(f==0?(k%2?-1.f:1.f):(a>16?-si[32-a]:si[a]))/16;
++    }
++}
++
++GSV_FFT static void prepare(const float * w,uint32_t * dst,int C,int K,bool quant) {
++    const size_t row=(C/2)*OB;
++    std::vector<uint32_t> tmp(quant ? NF*row : 0);
++    float mat[32*11];
++    twiddles(mat,K);
++    for (int o=0;o<C;o+=OB) {
++        if (!quant) {
++            weight(w,dst,C,K,o,mat);
++            dst+=NF*row;
++            continue;
++        }
++        weight(w,tmp.data(),C,K,o,mat);
++        for (int j=0;j<NF;++j) {
++            auto * p=tmp.data()+j*row;
++            if (j>=first_q) q_w(p,C);
++            const size_t count=j<first_q ? row : C+2*OB;
++            memcpy(dst,p,count*sizeof(*dst));
++            dst+=count;
++        }
++    }
++}
++
++template<bool Q8=false>
+ GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const float * x,const float * w,
+                                     const float * b,const float * res,float * out,
+-                                    int T,int C,int K,int dil,float slope,float in_slope) {
++                                    int T,int C,int K,int dil,float slope,float in_slope,
++                                    const uint32_t * cache=nullptr) {
+     const int nth=params->nth, ith=params->ith;
+     const int M=33-K;
+     const int blocks=(((T+M*dil-1)/(M*dil))*dil+W-1)/W;
+     // Reuse the direct-convolution work area. For short inputs the spectra
+     // of all filters may not fit. Process groups of output channels in turn.
+     const size_t xsize=size_t(W)*(NF*(C/2)+1);
+-    const size_t wsize=size_t(C/2)*NF*OB;
++    const size_t wsize=packed_stride(C,Q8);
+     const size_t available=params->wsize/sizeof(uint32_t);
+-    if (available < xsize+wsize) return false;
+-    const int max_channels=std::min<size_t>(C/OB,(available-xsize)/wsize);
++    if (available < xsize+(cache?0:wsize) || (Q8 && !cache)) return false;
++    const int max_channels=cache ? C/OB : std::min<size_t>(C/OB,(available-xsize)/wsize);
+     const int passes=(C/OB+max_channels-1)/max_channels;
+     const int cap=(C/OB+passes-1)/passes;
+-    int batch=std::min<size_t>(blocks,(available-cap*wsize)/xsize);
++    const size_t work_weight=cache ? 0 : cap*wsize;
++    int batch=std::min<size_t>(blocks,(available-work_weight)/xsize);
+     const int ds=(dil==3 || dil==5) && C<=192 && batch>=dil ? dil:1;
+     if (batch<blocks && ds>1) batch-=batch%ds;
+     auto * wq=(uint32_t *)params->wdata;
+-    auto * map=(index_block *)(wq+wsize*cap);
++    const auto * filters=cache ? cache : wq;
++    auto * map=(index_block *)(wq+work_weight);
+     auto * xp=(uint32_t *)(map+batch*TV);
+     float mat[32*11];
+-    for(int k=0;k<K;++k)for(int f=0;f<16;++f) {
+-        const int a=f*k%32;
+-        mat[k*32+f]=co[a>16?32-a:a]/16;
+-        mat[k*32+16+f]=(f==0?(k%2?-1.f:1.f):(a>16?-si[32-a]:si[a]))/16;
+-    }
++    if (!cache) twiddles(mat,K);
+     // If all transformed weights fit, partition time between tasks.
+     // Send each packed panel directly to the product before it leaves L2.
+     if(C<=192 && cap==C/OB && batch>=nth*ds && blocks>=nth*ds) {
+@@ -391,9 +430,11 @@ GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const fl
+         const int total=groups+blocks-lead;
+         auto * tilemap=map+ith*TV*ds;
+         auto * panel=xp+size_t(ith)*ds*TV*16*NF*(C/2);
+-        for(int o=ith;o<cap;o+=nth)
+-            weight(w,wq+o*wsize,C,K,o*OB,mat);
+-        ggml_barrier(params->threadpool);
++        if (!cache) {
++            for(int o=ith;o<cap;o+=nth)
++                weight(w,wq+o*wsize,C,K,o*OB,mat);
++            ggml_barrier(params->threadpool);
++        }
+         for(int g=total*ith/nth;g<total*(ith+1)/nth;++g) {
+             const bool interleaved=g<groups;
+             const int parts=interleaved?ds:1;
+@@ -407,18 +448,22 @@ GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const fl
+                 else if(parts==5)pack_group<5>(x,panel,tilemap,T,C,K,dil,c,in_slope,0,5);
+                 else pack_group<0>(x,panel,tilemap,T,C,K,dil,c,in_slope,0,1);
+             }
++            if constexpr (Q8) {
++                for(int p=0;p<parts;++p)for(int f=first_q;f<NF;++f)
++                    q_x(panel+(p*NF+f)*(C/2)*W,C);
++            }
+             for(int o=0;o<cap;++o) {
+-                auto * wt=wq+o*wsize;
+-                if(parts==3)emit<3>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
+-                else if(parts==5)emit<5>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
+-                else emit<0>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
++                auto * wt=filters+o*wsize;
++                if(parts==3)emit<3,Q8>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
++                else if(parts==5)emit<5,Q8>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
++                else emit<0,Q8>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
+             }
+         }
+         return true;
+     }
+     for (int start=0;start<C/OB;start+=cap) {
+         int count=std::min(cap,C/OB-start);
+-        for (int o=ith;o<count;o+=nth)
++        if (!cache) for (int o=ith;o<count;o+=nth)
+             weight(w,wq+o*wsize,C,K,(start+o)*OB,mat);
+         for(int first=0;first<blocks;first+=batch) {
+             const int n=std::min(batch,blocks-first);
+@@ -434,14 +479,21 @@ GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const fl
+                 pack_group<0>(x,xp,map,T,C,K,dil,c,in_slope,lead,n-lead);
+             }
+             ggml_barrier(params->threadpool);
++            if constexpr (Q8) {
++                for(int i=ith;i<n*(NF-first_q);i+=nth) {
++                    const int j=i/(NF-first_q)*NF+first_q+i%(NF-first_q);
++                    q_x(xp+j*(C/2)*W,C);
++                }
++                ggml_barrier(params->threadpool);
++            }
+             const int groups=lead/ds;
+             const int total=(groups+n-lead)*count;
+             for(int j=total*ith/nth;j<total*(ith+1)/nth;++j) {
+                 const int z=j/count,o=j%count,oc0=(start+o)*OB;
+-                auto * wt=wq+o*wsize;
+-                if(z>=groups)emit<0>(xp,wt,map,b,res,out,T,C,K,dil,slope,z-groups+lead,oc0);
+-                else if(ds==3)emit<3>(xp,wt,map,b,res,out,T,C,K,dil,slope,z*3,oc0);
+-                else if(ds==5)emit<5>(xp,wt,map,b,res,out,T,C,K,dil,slope,z*5,oc0);
++                auto * wt=filters+o*wsize;
++                if(z>=groups)emit<0,Q8>(xp,wt,map,b,res,out,T,C,K,dil,slope,z-groups+lead,oc0);
++                else if(ds==3)emit<3,Q8>(xp,wt,map,b,res,out,T,C,K,dil,slope,z*3,oc0);
++                else if(ds==5)emit<5,Q8>(xp,wt,map,b,res,out,T,C,K,dil,slope,z*5,oc0);
+             }
+             if(first+batch<blocks || start+cap<C/OB)ggml_barrier(params->threadpool);
+         }
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 9e6cf3f..bc76b7e 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11800,6 +11800,82 @@ static void gsv_time_conv(const float * x, const float * w, const float * bias,
+ #include "gsv-fftbf.h"
+ #include "gsv-winograd.h"
+ 
++#ifdef GSV_HAS_BF16_TIME
++// Each cache is a CPU leaf. Its shape describes the payload but does not
++// distinguish different kernel sizes, or different weights of the same size.
++struct gsv_filter_id {
++    uintptr_t weight;
++    uintptr_t data;
++    int kernel;
++};
++static_assert(sizeof(gsv_filter_id) <= GGML_MAX_OP_PARAMS, "filter tag");
++
++static bool gsv_cached_filter(const ggml_tensor * cache, const ggml_tensor * w, bool ready) {
++    if (!cache || !w || cache->op != GGML_OP_NONE || cache->type != GGML_TYPE_I32) return false;
++    gsv_filter_id id;
++    memcpy(&id,cache->op_params,sizeof(id));
++    return id.weight == (uintptr_t)w && id.kernel == w->ne[0] &&
++           (!ready || (id.data && id.data == (uintptr_t)w->data));
++}
++
++static bool gsv_can_cache(const ggml_tensor * w, bool quantize) {
++    return w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
++           (w->ne[0] == 7 || w->ne[0] == 11) && w->ne[1] == w->ne[2] && w->ne[3] == 1 &&
++           w->ne[1] >= 32 && w->ne[1] <= 384 && w->ne[1]%16 == 0 &&
++           gsv_bf16_available() && (!quantize || __builtin_cpu_supports("avx512vnni"));
++}
++
++static bool gsv_cache_shape(const ggml_tensor * cache, int c, bool quantize) {
++    return cache && cache->type == GGML_TYPE_I32 && ggml_is_contiguous(cache) &&
++           cache->ne[0] == (int64_t)gsv_fft::packed_stride(c,quantize) &&
++           cache->ne[1] == c/gsv_fft::OB && cache->ne[2] == 1 && cache->ne[3] == 1;
++}
++#endif
++
++struct ggml_tensor * ggml_cpu_conv_direct_1d_cache(
++        ggml_context * ctx, const ggml_tensor * w, bool quantize) {
++#ifdef GSV_HAS_BF16_TIME
++    if (ctx && gsv_can_cache(w,quantize)) {
++        const int c = (int)w->ne[1];
++        auto * cache = ggml_new_tensor_2d(ctx,GGML_TYPE_I32,gsv_fft::packed_stride(c,quantize),c/gsv_fft::OB);
++        const gsv_filter_id id{(uintptr_t)w,0,(int)w->ne[0]};
++        memcpy(cache->op_params,&id,sizeof(id));
++        return cache;
++    }
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(w); GGML_UNUSED(quantize);
++#endif
++    return nullptr;
++}
++
++bool ggml_cpu_conv_direct_1d_pack(ggml_tensor * cache, const ggml_tensor * w) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!gsv_cached_filter(cache,w,false) || !cache->data || !w->data || !gsv_can_cache(w,false) ||
++        (w->buffer && !ggml_backend_buffer_is_host(w->buffer)) ||
++        (cache->buffer && !ggml_backend_buffer_is_host(cache->buffer))) return false;
++    const int c = (int)w->ne[1];
++    const bool quantize = gsv_cache_shape(cache,c,true);
++    if (!(quantize ? gsv_can_cache(w,true) : gsv_cache_shape(cache,c,false))) return false;
++    gsv_fft::prepare((const float *)w->data,(uint32_t *)cache->data,c,(int)w->ne[0],quantize);
++    const gsv_filter_id id{(uintptr_t)w,(uintptr_t)w->data,(int)w->ne[0]};
++    memcpy(cache->op_params,&id,sizeof(id));
++    return true;
++#else
++    GGML_UNUSED(cache); GGML_UNUSED(w);
++    return false;
++#endif
++}
++
++void ggml_cpu_conv_direct_1d_use_cache(ggml_tensor * conv, ggml_tensor * cache) {
++    GGML_ASSERT(conv && conv->op == GGML_OP_CONV_DIRECT_1D);
++    conv->src[4] = nullptr;
++#ifdef GSV_HAS_BF16_TIME
++    if (gsv_cached_filter(cache,conv->src[0],true)) conv->src[4] = cache;
++#else
++    GGML_UNUSED(cache);
++#endif
++}
++
+ void ggml_compute_forward_conv_direct_1d(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -11871,9 +11947,17 @@ void ggml_compute_forward_conv_direct_1d(
+         }
+         if (IC == OC && IC % 16 == 0 && IC <= 384 && T == OL && T >= 2048 &&
+             pad == dil*(K/2) && in_scale == 1.f &&
+-            (K == 11 || K == 7) && IC >= (dil == 1 ? 32 : 48) &&
+-            gsv_fft::convolution_bf16(params, x_data, w_data, b_data, r_data, o_data,
+-                                      T, IC, K, dil, slope, in_slope)) return;
++            (K == 11 || K == 7) && IC >= (dil == 1 ? 32 : 48)) {
++            const auto * cached = dst->src[4];
++            const uint32_t * packed = nullptr;
++            bool q8 = false;
++            if (gsv_cached_filter(cached,w,true) && cached->data) {
++                q8 = gsv_cache_shape(cached,IC,true) && __builtin_cpu_supports("avx512vnni");
++                if (q8 || gsv_cache_shape(cached,IC,false)) packed = (const uint32_t *)cached->data;
++            }
++            auto fft = q8 && packed ? gsv_fft::convolution_bf16<true> : gsv_fft::convolution_bf16<false>;
++            if (fft(params,x_data,w_data,b_data,r_data,o_data,T,IC,K,dil,slope,in_slope,packed)) return;
++        }
+         if (gsv_bf16_time<4,4>(params, x_data, w_data, b_data, r_data, o_data,
+                                 T, OL, IC, OC, K, pad, dil, slope, in_scale, in_slope)) return;
+     }

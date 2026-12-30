@@ -1,0 +1,132 @@
+diff --git a/ggml/src/ggml-cpu/gsv-fft-int8.h b/ggml/src/ggml-cpu/gsv-fft-int8.h
+index 6230cde..f3167da 100644
+--- a/ggml/src/ggml-cpu/gsv-fft-int8.h
++++ b/ggml/src/ggml-cpu/gsv-fft-int8.h
+@@ -25,7 +25,7 @@ GSV_FFT static inline __m512i quant2(__m512i x,__m512 scale) {
+ GSV_FFT static inline __m512 safe_inv(__m512 max) {
+     return _mm512_div_ps(_mm512_set1_ps(127.f),_mm512_max_ps(max,_mm512_set1_ps(1e-30f)));
+ }
+-GSV_FFT static __attribute__((noinline)) void q_x(uint32_t * src,int C) {
++GSV_FFT static __attribute__((noinline)) void q_x(const uint32_t * src,uint32_t * dst,int C) {
+     __m512i mx[TV]={};
+     const auto sign=_mm512_set1_epi32(0x7fff7fff);
+     for(int i=0;i<C/2;i++) {
+@@ -43,12 +43,24 @@ GSV_FFT static __attribute__((noinline)) void q_x(uint32_t * src,int C) {
+             auto a=quant2(_mm512_loadu_si512(src+i*2*W+t*16),scale[t]);
+             auto b=quant2(_mm512_loadu_si512(src+i*2*W+W+t*16),scale[t]);
+             const auto q=_mm512_or_si512(a,_mm512_slli_epi32(b,16));
+-            _mm512_storeu_si512(src+i*W+t*16,_mm512_xor_si512(_mm512_set1_epi8(-128),q));
++            _mm512_storeu_si512(dst+i*W+t*16,_mm512_xor_si512(_mm512_set1_epi8(-128),q));
+         }
+     }
+-    for(int t=0;t<TV;++t)_mm512_storeu_si512(src+C/4*W+t*16,
++    for(int t=0;t<TV;++t)_mm512_storeu_si512(dst+C/4*W+t*16,
+         _mm512_castps_si512(_mm512_mul_ps(max_abs_pair(mx[t]),_mm512_set1_ps(1.f/127))));
+ }
++// Keep the first bins in BF16. Each remaining component occupies C/4 rows
++// of bytes and one row of scales. A group still starts at its original
++// address, so different threads can compact different groups independently.
++static inline int q_row(int f,int C) {
++    return first_q*(C/2)+(f-first_q)*(C/4+1);
++}
++GSV_FFT static void q_group(uint32_t * panel,int C) {
++    // Work in increasing order. For C >= 32 the write pointer never
++    // overtakes the read pointer, including the scale at the end.
++    for(int f=first_q;f<NF;++f)
++        q_x(panel+f*(C/2)*W,panel+q_row(f,C)*W,C);
++}
+ GSV_FFT_VNNI static __attribute__((noinline)) void q_w(uint32_t * src,int C) {
+     static_assert(OB==4, "weight tile width");
+     const auto mask=_mm512_set1_epi32(0x7fff7fff);
+@@ -95,4 +107,3 @@ GSV_FFT_VNNI static inline void dot8(const uint32_t * xq,const uint32_t * wq,int
+         }
+     }
+ }
+-#undef GSV_FFT_VNNI
+diff --git a/ggml/src/ggml-cpu/gsv-fftbf.h b/ggml/src/ggml-cpu/gsv-fftbf.h
+index 72c4c35..e71a804 100644
+--- a/ggml/src/ggml-cpu/gsv-fftbf.h
++++ b/ggml/src/ggml-cpu/gsv-fftbf.h
+@@ -167,7 +167,7 @@ GSV_FFT static inline void pack_pair(complex_vec (&v)[2][16],uint32_t * xp,int C
+         __m512 a[3],b[3];
+         project(v[0][f],a,f==0);
+         project(v[1][f],b,f==0);
+-        for(int j=0;j<3;++j) {
++        for(int j=0;j<(f?3:2);++j) {
+             auto * dest=xp+((group*NF+3*f+j)*(C/2)+c0/2)*(16*TV)+t*16;
+             _mm512_storeu_si512(dest,gsv_bf16_zip(a[j],b[j]));
+         }
+@@ -263,14 +263,15 @@ GSV_FFT static void weight(const float * w,uint32_t * wp,int C,int K,int o0,cons
+ #include "gsv-fft-int8.h"
+ 
+ template<bool Q8>
+-GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uint32_t * wp,int group,int C,
+-                                                        complex_vec (&y)[OB][TV][16]) {
++GSV_FFT static inline __attribute__((always_inline)) void calc_impl(
++        const uint32_t * xp,const uint32_t * wp,int group,int C,complex_vec (&y)[OB][TV][16]) {
+     for(int f=0;f<16;++f) {
+         __m512 p[3][OB][TV];
+-        #pragma GCC unroll 1
+-        for(int j=0;j<3;++j) {
++        // The real DC and Nyquist pair needs only two products.
++        for(int j=0;j<(f?3:2);++j) {
+             __m512 sum[OB][TV]={};
+-            const uint32_t * xq=xp+(group*NF+3*f+j)*(C/2)*TV*16;
++            const int row=Q8 && f ? q_row(3*f+j,C) : (3*f+j)*(C/2);
++            const uint32_t * xq=xp+(group*NF*(C/2)+row)*W;
+             if constexpr (Q8) {
+                 if (f!=0) {
+                     dot8(xq,wp+first_q*(C/2)*OB+(3*f+j-first_q)*(C+2*OB),C,p[j]);
+@@ -292,8 +293,9 @@ GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uin
+             for(int o=0;o<OB;o++)for(int t=0;t<TV;t++)p[j][o][t]=sum[o][t];
+         }
+         for(int o=0;o<OB;++o)for(int t=0;t<TV;++t) {
+-            auto a=p[0][o][t],b=p[1][o][t],d=p[2][o][t];
++            auto a=p[0][o][t],b=p[1][o][t];
+             if(f) {
++                auto d=p[2][o][t];
+                 auto re=_mm512_fmsub_ps(_mm512_set1_ps(2.f),a,_mm512_add_ps(b,d));
+                 y[o][t][f].r=_mm512_mul_ps(_mm512_set1_ps(2.f/3),re);
+                 y[o][t][f].i=_mm512_mul_ps(_mm512_set1_ps(1.1547005383792515f),_mm512_sub_ps(d,b));
+@@ -303,6 +305,19 @@ GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uin
+ 
+     for(int o=0;o<OB;++o)for(int t=0;t<TV;++t)inverse(y[o][t]);
+ }
++// Inline dot8 into the quantized transform without enabling VNNI on
++// machines executing the BF16 path. The caller checks both CPU features.
++template<bool Q8>
++static void calc(const uint32_t *,const uint32_t *,int,int,complex_vec (&)[OB][TV][16]);
++template<> GSV_FFT __attribute__((noinline)) void calc<false>(
++        const uint32_t * xp,const uint32_t * wp,int group,int C,complex_vec (&y)[OB][TV][16]) {
++    calc_impl<false>(xp,wp,group,C,y);
++}
++template<> GSV_FFT_VNNI __attribute__((noinline)) void calc<true>(
++        const uint32_t * xp,const uint32_t * wp,int group,int C,complex_vec (&y)[OB][TV][16]) {
++    calc_impl<true>(xp,wp,group,C,y);
++}
++#undef GSV_FFT_VNNI
+ template<int D,bool Q8>
+ GSV_FFT static __attribute__((noinline)) void emit(const uint32_t * xp,const uint32_t * wp,const index_block * map,
+                                   const float * bias,const float * res,float * out,
+@@ -459,8 +474,7 @@ GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const fl
+                 else pack_group<0>(x,panel,tilemap,T,C,K,dil,c,in_slope,0,1);
+             }
+             if constexpr (Q8) {
+-                for(int p=0;p<parts;++p)for(int f=first_q;f<NF;++f)
+-                    q_x(panel+(p*NF+f)*(C/2)*W,C);
++                for(int p=0;p<parts;++p)q_group(panel+p*NF*(C/2)*W,C);
+             }
+             for(int o=0;o<cap;++o) {
+                 auto * wt=filters+o*wsize;
+@@ -490,10 +504,7 @@ GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const fl
+             }
+             ggml_barrier(params->threadpool);
+             if constexpr (Q8) {
+-                for(int i=ith;i<n*(NF-first_q);i+=nth) {
+-                    const int j=i/(NF-first_q)*NF+first_q+i%(NF-first_q);
+-                    q_x(xp+j*(C/2)*W,C);
+-                }
++                for(int p=ith;p<n;p+=nth)q_group(xp+p*NF*(C/2)*W,C);
+                 ggml_barrier(params->threadpool);
+             }
+             const int groups=lead/ds;

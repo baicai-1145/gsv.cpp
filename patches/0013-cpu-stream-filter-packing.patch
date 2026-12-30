@@ -1,0 +1,198 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index 4f242df..d1d22f9 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -94,9 +94,13 @@ extern "C" {
+     // CPU-only Q8 residual blocks. Allocate and pack this cache in the
+     // same order as above. It is only valid for the tiled convolution.
+     // Keep intermediate tensors in [16, T, C/16] order across layers.
+-#define GGML_CPU_CONV_DIRECT_1D_TILES 2
++#define GGML_CPU_CONV_DIRECT_1D_TILES 3
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(
+         struct ggml_context * ctx, const struct ggml_tensor * w);
++    // Pack from temporary host storage. The shape can be unallocated and
++    // the input array can be released before constructing the graph.
++    GGML_BACKEND_API bool ggml_cpu_conv_direct_1d_pack_tiles(
++        struct ggml_tensor * cache, const struct ggml_tensor * shape, const float * data, size_t count);
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(
+         struct ggml_context * ctx, struct ggml_tensor * x);
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_from_tiles(
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 802d1ce..ee7bbdf 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3014,6 +3014,13 @@ struct ggml_cplan ggml_graph_plan(
+                     } break;
+                 case GGML_OP_CONV_DIRECT_1D:
+                     {
++                        if (ggml_get_op_params_i32(node, 9)) {
++                            // Tiled convolution reads its packed filter directly.
++                            // Share space for eight panels of six 64-point real
++                            // transforms across workers, independent of input length.
++                            cur = sizeof(float) * 8 * 6 * 96 * (node->src[1]->ne[1] / 2);
++                            break;
++                        }
+                         // packed kernel [IC*K, OCp] + padded bias + padded X rows
+                         const int64_t OCp = ((node->src[0]->ne[2] + 15) / 16) * 16;
+                         const int64_t pad = ggml_get_op_params_i32(node, 0);
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+index 8f6dae6..09cb185 100644
+--- a/ggml/src/ggml-cpu/gsv-channel-tiles.h
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -224,8 +224,7 @@ GSV_TILE static void run(const ggml_compute_params * params, const float * x, co
+     int S = packed_stride(C, true);
+     int M = 33 - K, shift = origin % (M * dil);
+     int blocks = (((T + shift + M * dil - 1) / (M * dil)) * dil + H - 1) / H;
+-    // The ordinary convolution workspace includes C*T floats.
+-    // Even the shortest accepted signal has room for a complete strip.
++    // The graph planner reserves a bounded panel shared by all workers.
+     const size_t words = size_t(H) * NF * (C / 2);
+     const size_t capacity = params->wsize / sizeof(uint32_t) / words;
+     GGML_ASSERT(capacity > 0);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index ea47055..2cc8ff9 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11810,6 +11810,7 @@ struct gsv_filter_id {
+     uintptr_t weight;
+     uintptr_t data;
+     int kernel;
++    bool standalone = false;
+ };
+ static_assert(sizeof(gsv_filter_id) <= GGML_MAX_OP_PARAMS, "filter tag");
+ 
+@@ -11818,7 +11819,7 @@ static bool gsv_cached_filter(const ggml_tensor * cache, const ggml_tensor * w,
+     gsv_filter_id id;
+     memcpy(&id,cache->op_params,sizeof(id));
+     return id.weight == (uintptr_t)w && id.kernel == w->ne[0] &&
+-           (!ready || (id.data && id.data == (uintptr_t)w->data));
++           (!ready || (id.data && id.data == (uintptr_t)(id.standalone ? cache->data : w->data)));
+ }
+ 
+ static bool gsv_can_cache(const ggml_tensor * w, bool quantize) {
+@@ -11873,6 +11874,25 @@ struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(ggml_context * ctx, cons
+     return nullptr;
+ }
+ 
++bool ggml_cpu_conv_direct_1d_pack_tiles(ggml_tensor * cache, const ggml_tensor * shape,
++                                        const float * data, size_t count) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!data || !gsv_cached_filter(cache,shape,false) || !cache->data ||
++        !gsv_channel_tiles::supported(shape) || count != (size_t)ggml_nelements(shape) ||
++        (cache->buffer && !ggml_backend_buffer_is_host(cache->buffer))) return false;
++    const int c = (int)shape->ne[1];
++    if (!gsv_tile_cache_shape(cache,c)) return false;
++    gsv_fft::prepare(data,(uint32_t *)cache->data,c,(int)shape->ne[0],true);
++    gsv_channel_tiles::reorder((uint32_t *)cache->data,c);
++    const gsv_filter_id id{(uintptr_t)shape,(uintptr_t)cache->data,(int)shape->ne[0],true};
++    memcpy(cache->op_params,&id,sizeof(id));
++    return true;
++#else
++    GGML_UNUSED(cache); GGML_UNUSED(shape); GGML_UNUSED(data); GGML_UNUSED(count);
++    return false;
++#endif
++}
++
+ bool ggml_cpu_conv_direct_1d_pack(ggml_tensor * cache, const ggml_tensor * w) {
+ #ifdef GSV_HAS_BF16_TIME
+     if (!gsv_cached_filter(cache,w,false) || !cache->data || !w->data || !gsv_can_cache(w,false) ||
+@@ -11880,11 +11900,14 @@ bool ggml_cpu_conv_direct_1d_pack(ggml_tensor * cache, const ggml_tensor * w) {
+         (cache->buffer && !ggml_backend_buffer_is_host(cache->buffer))) return false;
+     const int c = (int)w->ne[1];
+     const bool tiled = gsv_tile_cache_shape(cache,c);
+-    const bool quantize = tiled || gsv_cache_shape(cache,c,true);
+-    if (tiled && !gsv_channel_tiles::supported(w)) return false;
+-    if (!(quantize ? gsv_can_cache(w,true) : gsv_cache_shape(cache,c,false))) return false;
+-    gsv_fft::prepare((const float *)w->data,(uint32_t *)cache->data,c,(int)w->ne[0],quantize);
+-    if (tiled) gsv_channel_tiles::reorder((uint32_t *)cache->data,c);
++    const bool quantize = gsv_cache_shape(cache,c,true);
++    if (tiled) {
++        if (!ggml_cpu_conv_direct_1d_pack_tiles(cache,w,(const float *)w->data,(size_t)ggml_nelements(w)))
++            return false;
++    } else {
++        if (!(quantize ? gsv_can_cache(w,true) : gsv_cache_shape(cache,c,false))) return false;
++        gsv_fft::prepare((const float *)w->data,(uint32_t *)cache->data,c,(int)w->ne[0],quantize);
++    }
+     const gsv_filter_id id{(uintptr_t)w,(uintptr_t)w->data,(int)w->ne[0]};
+     memcpy(cache->op_params,&id,sizeof(id));
+     return true;
+@@ -11957,8 +11980,10 @@ ggml_tensor * ggml_cpu_conv_direct_1d_tiled(
+     ggml_tensor * skip = res ? ggml_reshape_2d(ctx,res,x->ne[1],w->ne[1]) : nullptr;
+     ggml_tensor * y = ggml_conv_direct_1d_fused(ctx,w,in,bias,skip,(int)(w->ne[0]/2)*dilation,
+                                               dilation,slope,1.f,in_slope);
+-    ggml_set_op_params_i32(y,9,1);
+-    y->src[4] = cache;
++    // The logical filter is only needed for shape inference and binding
++    // above. Do not retain it or allocate a dense copy in the graph.
++    ggml_set_op_params_i32(y,9,(int)w->ne[0]);
++    y->src[0] = cache;
+     return ggml_reshape_3d(ctx,y,16,x->ne[1],x->ne[2]);
+ #else
+     GGML_UNUSED(ctx); GGML_UNUSED(w); GGML_UNUSED(cache); GGML_UNUSED(x); GGML_UNUSED(bias);
+@@ -11975,16 +12000,17 @@ void ggml_compute_forward_conv_direct_1d(
+     const ggml_tensor * x    = dst->src[1];   // [T, IC] contiguous
+     const ggml_tensor * bias = dst->src[2];   // [OC] or NULL
+ 
+-    GGML_ASSERT(w->type == GGML_TYPE_F32);
++    const int tile_kernel = ggml_get_op_params_i32(dst, 9);
++    GGML_ASSERT(w->type == (tile_kernel ? GGML_TYPE_I32 : GGML_TYPE_F32));
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(bias == NULL || bias->type == GGML_TYPE_F32);
+     GGML_ASSERT(ggml_is_contiguous(x));
+     GGML_ASSERT(ggml_is_contiguous(dst));
+ 
+-    const int64_t K  = w->ne[0];
+-    const int64_t IC = w->ne[1];
+-    const int64_t OC = w->ne[2];
++    const int64_t K  = tile_kernel ? tile_kernel : w->ne[0];
++    const int64_t IC = tile_kernel ? x->ne[1] : w->ne[1];
++    const int64_t OC = tile_kernel ? x->ne[1] : w->ne[2];
+     const int64_t T  = x->ne[0];
+     const int64_t OL = dst->ne[0];
+ 
+@@ -12005,6 +12031,22 @@ void ggml_compute_forward_conv_direct_1d(
+     const int ith = params->ith;
+     const int nth = params->nth;
+ 
++    const float * x_data = (const float *) x->data;
++    const float * b_data = bias ? (const float *) bias->data : nullptr;
++    const float * r_data = has_res ? (const float *) res->data : nullptr;
++          float * o_data = (float *) dst->data;
++#ifdef GSV_HAS_BF16_TIME
++    if (tile_kernel) {
++        GGML_ASSERT(gsv_tile_cache_shape(w,(int)IC));
++        auto run = IC == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
++        run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
++            (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8));
++        return;
++    }
++#else
++    GGML_ASSERT(!tile_kernel);
++#endif
++
+     const int64_t OCp = ((OC + 15) / 16) * 16;
+     const int64_t KP  = IC * K;
+     const int64_t L   = T + 2*pad;              // padded X row length
+@@ -12015,21 +12057,9 @@ void ggml_compute_forward_conv_direct_1d(
+     float * Xp    = bp + OCp;                   // [IC][L] zero-padded X
+     GGML_ASSERT(params->wsize >= (size_t)(KP * OCp + OCp + IC * L) * sizeof(float));
+ 
+-    const float * x_data = (const float *) x->data;
+     const float * w_data = (const float *) w->data;
+-    const float * b_data = bias ? (const float *) bias->data : nullptr;
+-    const float * r_data = has_res ? (const float *) res->data : nullptr;
+-          float * o_data = (float *) dst->data;
+ 
+ #ifdef GSV_HAS_BF16_TIME
+-    if (ggml_get_op_params_i32(dst,9)) {
+-        const auto * cache = dst->src[4];
+-        GGML_ASSERT(gsv_cached_filter(cache,w,true) && gsv_tile_cache_shape(cache,(int)IC));
+-        auto run = IC == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
+-        run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
+-            (const uint32_t *)cache->data,ggml_get_op_params_i32(dst,8));
+-        return;
+-    }
+     // Narrow guard keeps unusual layouts, activation types (including tanh)
+     // and very short inputs on the original FP32 path.
+     if (ggml_get_op_params_i32(dst, 7) && !params->use_ref &&

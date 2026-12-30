@@ -1,0 +1,140 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index a8ae330..4f242df 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -94,7 +94,7 @@ extern "C" {
+     // CPU-only Q8 residual blocks. Allocate and pack this cache in the
+     // same order as above. It is only valid for the tiled convolution.
+     // Keep intermediate tensors in [16, T, C/16] order across layers.
+-#define GGML_CPU_CONV_DIRECT_1D_TILES 1
++#define GGML_CPU_CONV_DIRECT_1D_TILES 2
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(
+         struct ggml_context * ctx, const struct ggml_tensor * w);
+     GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+index 9439f52..8f6dae6 100644
+--- a/ggml/src/ggml-cpu/gsv-channel-tiles.h
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -8,25 +8,28 @@ namespace gsv_channel_tiles {
+ using namespace gsv_fft;
+ #define GSV_TILE __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,avx512vnni")))
+ 
+-constexpr int outputs = 32;
+-constexpr int rows = outputs / OB;
++// At 48 channels use three vectors so one pass covers the entire width.
++// Other supported widths share the original pair of 16-channel vectors.
++constexpr int outputs(int c) { return c == 48 ? 48 : 32; }
++constexpr int rows(int c) { return outputs(c) / OB; }
++constexpr bool width(int64_t c) { return c >= 32 && c <= 384 && (c % 32 == 0 || c == 48); }
+ 
+ static bool supported(const ggml_tensor * w) {
+     return w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && (w->ne[0] == 7 || w->ne[0] == 11) &&
+-           w->ne[1] == w->ne[2] && w->ne[3] == 1 && w->ne[1] >= 64 && w->ne[1] <= 384 && w->ne[1] % outputs == 0 &&
++           w->ne[1] == w->ne[2] && w->ne[3] == 1 && width(w->ne[1]) &&
+            gsv_bf16_available() && __builtin_cpu_supports("avx512vnni");
+ }
+ 
+ // Cache rows differ from the standard layout by shape as well as order.
+-// Put all 32 output channels for a given group of input bytes together.
++// Put one group of output channels for a given set of input bytes together.
+ static void reorder(uint32_t * data, int C) {
+     const size_t stride = packed_stride(C, true);
+-    std::vector<uint32_t> tmp(rows * stride);
+-    for (int o = 0; o < C; o += outputs) {
++    std::vector<uint32_t> tmp(rows(C) * stride);
++    for (int o = 0; o < C; o += outputs(C)) {
+         auto * dst = data + (o / OB) * stride;
+         memcpy(tmp.data(), dst, tmp.size() * sizeof(uint32_t));
+         for (size_t j = 0; j < stride; j += OB)
+-            for (int r = 0; r < rows; ++r) {
++            for (int r = 0; r < rows(C); ++r) {
+                 memcpy(dst, tmp.data() + r * stride + j, OB * sizeof(uint32_t));
+                 dst += OB;
+             }
+@@ -213,10 +216,10 @@ GSV_TILE static __attribute__((noinline)) void calc(const uint32_t * xp, const u
+             inverse(y[o][t]);
+ }
+ 
++template <int V, int H>
+ GSV_TILE static void run(const ggml_compute_params * params, const float * x, const float * b, const float * res,
+                          float * out, int T, int C, int K, int dil, float slope, float in_slope,
+                          const uint32_t * cache, int origin) {
+-    constexpr int V = outputs / 16, H = 6;
+     const int strip = C >= 320 ? 8 : C >= 128 ? 2 : 4;
+     int S = packed_stride(C, true);
+     int M = 33 - K, shift = origin % (M * dil);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 593c707..ea47055 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11836,8 +11836,8 @@ static bool gsv_cache_shape(const ggml_tensor * cache, int c, bool quantize) {
+ 
+ static bool gsv_tile_cache_shape(const ggml_tensor * cache, int c) {
+     return cache && cache->type == GGML_TYPE_I32 && ggml_is_contiguous(cache) &&
+-           cache->ne[0] == (int64_t)gsv_fft::packed_stride(c,true)*gsv_channel_tiles::rows &&
+-           cache->ne[1] == c/gsv_channel_tiles::outputs && cache->ne[2] == 1 && cache->ne[3] == 1;
++           cache->ne[0] == (int64_t)gsv_fft::packed_stride(c,true)*gsv_channel_tiles::rows(c) &&
++           cache->ne[1] == c/gsv_channel_tiles::outputs(c) && cache->ne[2] == 1 && cache->ne[3] == 1;
+ }
+ #endif
+ 
+@@ -11861,8 +11861,8 @@ struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(ggml_context * ctx, cons
+ #ifdef GSV_HAS_BF16_TIME
+     if (ctx && gsv_channel_tiles::supported(w)) {
+         const int c = (int)w->ne[1];
+-        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, gsv_fft::packed_stride(c, true)*gsv_channel_tiles::rows,
+-                                         c/gsv_channel_tiles::outputs);
++        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, gsv_fft::packed_stride(c, true)*gsv_channel_tiles::rows(c),
++                                         c/gsv_channel_tiles::outputs(c));
+         const gsv_filter_id id{(uintptr_t)w, 0, (int)w->ne[0]};
+         memcpy(cache->op_params, &id, sizeof(id));
+         return cache;
+@@ -11908,15 +11908,15 @@ void ggml_cpu_conv_direct_1d_use_cache(ggml_tensor * conv, ggml_tensor * cache)
+ #ifdef GSV_HAS_BF16_TIME
+ static bool gsv_tile_input(const ggml_tensor * t) {
+     return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == 16 &&
+-           t->ne[1] >= 2048 && t->ne[1] <= 2097152 && t->ne[2] >= 4 && t->ne[2] <= 24 &&
+-           t->ne[2] % 2 == 0 && t->ne[3] == 1;
++           t->ne[1] >= 2048 && t->ne[1] <= 2097152 && t->ne[2] >= 2 && t->ne[2] <= 24 &&
++           gsv_channel_tiles::width(16*t->ne[2]) && t->ne[3] == 1;
+ }
+ #endif
+ 
+ ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(ggml_context * ctx, ggml_tensor * x) {
+ #ifdef GSV_HAS_BF16_TIME
+     if (!ctx || !x || x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) ||
+-        x->ne[0] < 2048 || x->ne[0] > 2097152 || x->ne[1] < 64 || x->ne[1] > 384 || x->ne[1] % 32 ||
++        x->ne[0] < 2048 || x->ne[0] > 2097152 || !gsv_channel_tiles::width(x->ne[1]) ||
+         !gsv_bf16_available() || !__builtin_cpu_supports("avx512vnni")) return nullptr;
+     return ggml_custom_4d(ctx, GGML_TYPE_F32, 16, x->ne[0], x->ne[1]/16, 1, &x, 1,
+                           gsv_channel_tiles::permute<false>, GGML_N_TASKS_MAX, nullptr);
+@@ -12025,8 +12025,9 @@ void ggml_compute_forward_conv_direct_1d(
+     if (ggml_get_op_params_i32(dst,9)) {
+         const auto * cache = dst->src[4];
+         GGML_ASSERT(gsv_cached_filter(cache,w,true) && gsv_tile_cache_shape(cache,(int)IC));
+-        gsv_channel_tiles::run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
+-                               (const uint32_t *)cache->data,ggml_get_op_params_i32(dst,8));
++        auto run = IC == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
++        run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
++            (const uint32_t *)cache->data,ggml_get_op_params_i32(dst,8));
+         return;
+     }
+     // Narrow guard keeps unusual layouts, activation types (including tanh)
+@@ -12051,7 +12052,7 @@ void ggml_compute_forward_conv_direct_1d(
+         if (fast && T == OL && T >= 4096 && (IC == 24 || IC == 16) && IC == OC &&
+             (K == 3 || K == 7 || K == 11) && in_scale == 1.f &&
+             gsv_narrow::run(params,x_data,w_data,b_data,r_data,o_data,T,IC,K,pad,dil,slope,in_slope,origin)) return;
+-        if (IC == OC && IC % 16 == 0 && IC >= 48 && IC <= 384 && T == OL && T >= 2048 &&
++        if (IC == OC && IC % 16 == 0 && IC >= (fast ? 32 : 48) && IC <= 384 && T == OL && T >= 2048 &&
+             K == 3 && pad == dil && (dil == 1 || dil == 3 || dil == 5) && in_scale == 1.f) {
+             auto win = fast
+                 ? (dil == 1 ? gsv_win::convolution<1,true> : dil == 3 ? gsv_win::convolution<3,true> : gsv_win::convolution<5,true>)
+@@ -12060,7 +12061,7 @@ void ggml_compute_forward_conv_direct_1d(
+         }
+         if (IC == OC && IC % 16 == 0 && IC <= 384 && T == OL && T >= 2048 &&
+             pad == dil*(K/2) && in_scale == 1.f &&
+-            (K == 11 || K == 7) && IC >= (dil == 1 ? 32 : 48)) {
++            (K == 11 || K == 7) && IC >= (dil == 1 || dst->src[4] ? 32 : 48)) {
+             const auto * cached = dst->src[4];
+             const uint32_t * packed = nullptr;
+             bool q8 = false;

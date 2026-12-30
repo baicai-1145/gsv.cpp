@@ -1,0 +1,76 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index ad0af7f..a0732ba 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11647,6 +11647,47 @@ static inline void conv_cd1d_store6(float * o, __m256 v, const float * r,
+ }
+ #endif
+ 
++#if defined(__AVX2__) && defined(__GNUC__) && defined(__x86_64__)
++// Vectorize over time. One 32-sample window feeds eight output channels.
++__attribute__((target("avx512f"),noinline))
++static void gsv_time_conv(const float * x, const float * w, const float * bias,
++                          const float * res, float * out, int64_t lo, int64_t hi,
++                          int64_t L, int64_t OL, int64_t IC, int64_t OC, int64_t K,
++                          int64_t dil, float slope) {
++    for (int64_t t = lo; t < hi; t += 32) {
++        for (int64_t o = 0; o < OC; o += 8) {
++            __m512 a[8] = {}, b[8] = {};
++            const float * wp = w;
++            for (int64_t ic = 0; ic < IC; ++ic) {
++                const float * xp = x + ic*L + t;
++                for (int64_t k = 0; k < K; ++k, wp += OC) {
++                    __m512 x0 = _mm512_loadu_ps(xp + k*dil);
++                    __m512 x1 = _mm512_loadu_ps(xp + k*dil + 16);
++                    #pragma GCC unroll 8
++                    for (int j = 0; j < 8; ++j) {
++                        __m512 v = _mm512_set1_ps(wp[o+j]);
++                        a[j] = _mm512_fmadd_ps(x0, v, a[j]);
++                        b[j] = _mm512_fmadd_ps(x1, v, b[j]);
++                    }
++                }
++            }
++            for (int j = 0; j < 8; ++j) {
++                for (int h = 0; h < 2; ++h) {
++                    const int64_t at = (o+j)*OL + t + h*16;
++                    __m512 v = _mm512_add_ps(h ? b[j] : a[j], _mm512_set1_ps(bias[o+j]));
++                    if (res) v = _mm512_add_ps(v, _mm512_loadu_ps(res + at));
++                    if (slope != 0.f) {
++                        const __m512 zero = _mm512_setzero_ps();
++                        v = _mm512_fmadd_ps(_mm512_set1_ps(slope), _mm512_min_ps(v, zero), _mm512_max_ps(v, zero));
++                    }
++                    _mm512_storeu_ps(out + at, v);
++                }
++            }
++        }
++    }
++}
++#endif
++
+ void ggml_compute_forward_conv_direct_1d(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -11765,10 +11806,22 @@ void ggml_compute_forward_conv_direct_1d(
+             (int64_t)(131072 / (16 * KP * 4 + 1))));
+ 
+     const int64_t per_t = (n_tb + nth - 1) / nth;
+-    const int64_t tb0   = std::min<int64_t>(ith * per_t, n_tb);
++    int64_t tb0         = std::min<int64_t>(ith * per_t, n_tb);
+     const int64_t tb1   = std::min<int64_t>(tb0 + per_t, n_tb);
+ 
+ #if defined(__AVX2__)
++#if defined(__GNUC__) && defined(__x86_64__)
++    const char * time_conv = getenv("GSV_TIME_CONV");
++    if (OC >= 64 && OC == OCp && slope >= 0.f && __builtin_cpu_supports("avx512f") &&
++        time_conv && strcmp(time_conv, "1") == 0) {
++        // 96 samples are an integer number of both 32- and 6-wide tiles.
++        // Leave the original scalar tail (bias before reduction) unchanged.
++        const int64_t end = tb0 + ((std::min(tb1, OL/TB) - tb0) / 16) * 16;
++        gsv_time_conv(Xp, Wt, bp, has_res ? r_data : nullptr, o_data,
++                      tb0*TB, end*TB, L, OL, IC, OC, K, dil, slope);
++        tb0 = end;
++    }
++#endif
+     for (int64_t ts = tb0; ts < tb1; ts += TSB) {
+         const int64_t te = std::min<int64_t>(ts + TSB, tb1);
+         for (int64_t ob = 0; ob < n_ob; ob += OSB) {

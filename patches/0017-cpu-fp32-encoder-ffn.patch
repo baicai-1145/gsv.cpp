@@ -1,0 +1,220 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index ee1c7e7..015ecd2 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -91,6 +91,11 @@ extern "C" {
+     GGML_BACKEND_API void ggml_cpu_conv_direct_1d_use_cache(
+         struct ggml_tensor * conv, struct ggml_tensor * cache);
+ 
++    // Enable the CPU F(4,3) encoder kernel before building the graph.
++    // It may read an F16 checkpoint directly. Arithmetic stays in F32.
++#define GGML_CPU_CONV_DIRECT_1D_FFN 1
++    GGML_BACKEND_API bool ggml_cpu_conv_direct_1d_use_ffn(struct ggml_tensor * conv);
++
+     // CPU-only Q8 residual blocks. Allocate and pack this cache in the
+     // same order as above. It is only valid for the tiled convolution.
+     // Keep intermediate tensors in [16, T, C/16] order across layers.
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index ee7bbdf..1b6b13e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3014,6 +3014,13 @@ struct ggml_cplan ggml_graph_plan(
+                     } break;
+                 case GGML_OP_CONV_DIRECT_1D:
+                     {
++                        if (ggml_get_op_params_i32(node, 10)) {
++                            // Six F(4,3) coordinates per input channel. Each
++                            // worker also needs a private set of eight filters.
++                            const size_t groups = (node->ne[0] + 127) / 128;
++                            cur = sizeof(float) * 6 * node->src[1]->ne[1] * (groups*32 + n_tasks*8);
++                            break;
++                        }
+                         if (ggml_get_op_params_i32(node, 9)) {
+                             // Tiled convolution reads its packed filter directly.
+                             // Share space for eight panels of six 64-point real
+diff --git a/ggml/src/ggml-cpu/gsv-winograd.h b/ggml/src/ggml-cpu/gsv-winograd.h
+index c5c0c33..c8d9fe6 100644
+--- a/ggml/src/ggml-cpu/gsv-winograd.h
++++ b/ggml/src/ggml-cpu/gsv-winograd.h
+@@ -254,6 +254,108 @@ GSV_WIN static bool convolution(const ggml_compute_params * params,const float *
+     }
+     return true;
+ }
++
++// Encoder FFNs use different input and output channel counts. Keep both
++// transforms and the products in FP32, even with an FP16 checkpoint.
++// Transform only eight output filters at a time into per-worker scratch.
++constexpr int ffn_outputs = 8;
++constexpr int ffn_width = 32; // two vectors of 16 four-sample windows
++
++template<bool Half>
++GSV_WIN static void ffn_weights(const void * data, float * dst, int I, int first) {
++    const auto ix = _mm512_setr_epi32(0,3,6,9,12,15,18,21,24,27,30,33,36,39,42,45);
++    const auto sa = _mm512_set1_ps(1.f / (2 * aa * (aa - bb)));
++    const auto sb = _mm512_set1_ps(1.f / (2 * bb * (bb - aa)));
++    for (int o = 0; o < ffn_outputs; ++o) {
++        for (int i = 0; i < I; i += 16) {
++            // Deinterleave 16 triples without gathering strided half words.
++            int at = ((first + o) * I + i) * 3;
++            __m512 v[3], tap[3];
++            for (int k = 0; k < 3; ++k) {
++                if constexpr (Half) {
++                    const auto * p = (const ggml_fp16_t *)data + at + 16*k;
++                    v[k] = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)p));
++                } else {
++                    v[k] = _mm512_loadu_ps((const float *)data + at + 16*k);
++                }
++            }
++            for (int k = 0; k < 3; ++k) {
++                auto p = _mm512_add_epi32(ix, _mm512_set1_epi32(k));
++                auto lo = _mm512_permutex2var_ps(v[0], p, v[1]);
++                auto high = _mm512_cmpge_epi32_mask(p, _mm512_set1_epi32(32));
++                tap[k] = _mm512_mask_permutexvar_ps(lo, high, p, v[2]);
++            }
++            auto a = _mm512_fmadd_ps(_mm512_set1_ps(aa), tap[2], tap[0]);
++            auto b = _mm512_fmadd_ps(_mm512_set1_ps(bb), tap[2], tap[0]);
++            auto * w = dst + o*I*F + i;
++            _mm512_storeu_ps(w, tap[0]);
++            _mm512_storeu_ps(w + I,   sa * _mm512_fmadd_ps(_mm512_set1_ps(pa), tap[1], a));
++            _mm512_storeu_ps(w + 2*I, sa * _mm512_fnmadd_ps(_mm512_set1_ps(pa), tap[1], a));
++            _mm512_storeu_ps(w + 3*I, sb * _mm512_fmadd_ps(_mm512_set1_ps(pb), tap[1], b));
++            _mm512_storeu_ps(w + 4*I, sb * _mm512_fnmadd_ps(_mm512_set1_ps(pb), tap[1], b));
++            _mm512_storeu_ps(w + 5*I, tap[2]);
++        }
++    }
++}
++
++GSV_WIN static __attribute__((noinline)) void ffn_tile(
++        const float * x, const float * w, const float * bias, float * y, int T, int I, int pos) {
++    __m512 m[ffn_outputs][2][F];
++    for (int f = 0; f < F; ++f) {
++        __m512 sum[ffn_outputs][2] = {};
++        for (int c = 0; c < I; ++c) {
++            auto * p = x + (f*I+c)*ffn_width;
++            auto a = _mm512_loadu_ps(p);
++            auto b = _mm512_loadu_ps(p+16);
++#pragma GCC unroll 8
++            for (int h = 0; h < ffn_outputs; ++h) {
++                auto k = _mm512_set1_ps(w[(h*F+f)*I+c]);
++                sum[h][0] = _mm512_fmadd_ps(a, k, sum[h][0]);
++                sum[h][1] = _mm512_fmadd_ps(b, k, sum[h][1]);
++            }
++        }
++        for (int h = 0; h < ffn_outputs; ++h)
++            for (int j = 0; j < 2; ++j) m[h][j][f] = sum[h][j];
++    }
++    for (int h = 0; h < ffn_outputs; ++h) {
++        auto z = _mm512_set1_ps(bias[h]);
++        store<1>(m[h][0], nullptr, y+h*T, T, pos, z, 0.f);
++        if (pos+64 < T) store<1>(m[h][1], nullptr, y+h*T, T, pos+64, z, 0.f);
++    }
++}
++
++GSV_WIN static void ffn(const ggml_compute_params * params, ggml_tensor * dst) {
++    const auto * w = dst->src[0];
++    const auto * x = (const float *)dst->src[1]->data;
++    const auto * b = (const float *)dst->src[2]->data;
++    auto * y = (float *)dst->data;
++    const int T = dst->ne[0], I = w->ne[1], O = w->ne[2];
++    const int groups = (T + 127) / 128;
++    const int ith = params->ith, nth = params->nth;
++    const int span = F * I * ffn_width;
++    const int slot = F * I * ffn_outputs;
++    GGML_ASSERT(params->wsize / sizeof(float) >= size_t(groups) * span + size_t(nth) * slot);
++    auto * xp = (float *)params->wdata;
++    for (int c = I*ith/nth; c < I*(ith+1)/nth; ++c) {
++        for (int g = 0; g < groups; ++g) {
++            for (int j = 0; j < 2; ++j) {
++                int pos = 128*g + 64*j;
++                __m512 v[F] = {};
++                if (pos < T) transform<1>(x+c*T, T, pos, 0.f, v);
++                for (int f = 0; f < F; ++f)
++                    _mm512_storeu_ps(xp + g*span + (f*I+c)*ffn_width + 16*j, v[f]);
++            }
++        }
++    }
++    ggml_barrier(params->threadpool);
++    auto * wp = xp + groups*span + ith*slot;
++    auto pack = w->type == GGML_TYPE_F16 ? ffn_weights<true> : ffn_weights<false>;
++    for (int o = ith*ffn_outputs; o < O; o += nth*ffn_outputs) {
++        pack(w->data, wp, I, o);
++        for (int g = 0; g < groups; ++g)
++            ffn_tile(xp + g*span, wp, b+o, y+o*T, T, I, 128*g);
++    }
++}
+ #undef GSV_WIN
+ }
+ #endif
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 008ca92..887f868 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12040,6 +12040,36 @@ ggml_tensor * ggml_cpu_conv_direct_1d_tiled(
+ #endif
+ }
+ 
++bool ggml_cpu_conv_direct_1d_use_ffn(ggml_tensor * t) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!t || t->op != GGML_OP_CONV_DIRECT_1D || !gsv_bf16_available() ||
++        ggml_get_op_params_i32(t,0) != 1 || ggml_get_op_params_i32(t,1) != 1 ||
++        ggml_get_op_params_f32(t,2) != 0.f || ggml_get_op_params_f32(t,4) != 1.f ||
++        ggml_get_op_params_f32(t,5) != 0.f || ggml_get_op_params_i32(t,7) ||
++        ggml_get_op_params_i32(t,9) || ggml_get_op_params_i32(t,10)) return false;
++    auto * w = t->src[0];
++    auto * x = t->src[1];
++    auto * b = t->src[2];
++    if (!w || !x || !b || t->src[3] || w->ne[0] != 3 || w->ne[3] != 1 ||
++        !((w->ne[1] == 192 && w->ne[2] == 768) || (w->ne[1] == 768 && w->ne[2] == 192)) ||
++        x->ne[0] < 16 || x->ne[0] > 4096 || x->ne[1] != w->ne[1] || !ggml_is_matrix(x) ||
++        !ggml_is_vector(b) || b->ne[0] != w->ne[2] || !ggml_is_contiguous(b) ||
++        !ggml_is_contiguous(w) || w->type != GGML_TYPE_F32) return false;
++    // Bypass only an ordinary ggml_cast. The filter transform widens its
++    // F16 source in registers, avoiding an extra FP32 copy for every layer.
++    if (w->op == GGML_OP_CPY && w->src[1] == w && w->src[0] &&
++        w->src[0]->type == GGML_TYPE_F16 && ggml_are_same_shape(w,w->src[0]) &&
++        ggml_is_contiguous(w->src[0])) {
++        t->src[0] = w->src[0];
++    }
++    ggml_set_op_params_i32(t,10,1);
++    return true;
++#else
++    GGML_UNUSED(t);
++    return false;
++#endif
++}
++
+ void ggml_compute_forward_conv_direct_1d(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -12048,6 +12078,12 @@ void ggml_compute_forward_conv_direct_1d(
+     const ggml_tensor * x    = dst->src[1];   // [T, IC] contiguous
+     const ggml_tensor * bias = dst->src[2];   // [OC] or NULL
+ 
++#ifdef GSV_HAS_BF16_TIME
++    if (ggml_get_op_params_i32(dst, 10)) {
++        gsv_win::ffn(params,dst);
++        return;
++    }
++#endif
+     const int tile_kernel = ggml_get_op_params_i32(dst, 9);
+     GGML_ASSERT(w->type == (tile_kernel ? GGML_TYPE_I32 : GGML_TYPE_F32));
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 39e5f36..78f76c4 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6569,11 +6569,12 @@ struct ggml_tensor * ggml_conv_direct_1d_fused(
+ 
+     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, OL, OC);
+ 
+-    // op_params layout (8 x int32):
++    // op_params layout (11 x int32):
+     //   [0] pad, [1] dil, [2] leaky_slope (f32), [3] has_bias,
+     //   [4] in_scale (f32), [5] in_slope (f32), [6] has_res, [7] allow mixed precision
+     //   [8] time origin, [9] channels stored in blocks of 16 on CPU
+-    int32_t params[10] = { pad, dil };
++    //   [10] CPU encoder FFN with FP32 transforms
++    int32_t params[11] = { pad, dil };
+     memcpy(&params[2], &leaky_slope, sizeof(float));
+     params[3] = bias != NULL;
+     memcpy(&params[4], &in_scale, sizeof(float));

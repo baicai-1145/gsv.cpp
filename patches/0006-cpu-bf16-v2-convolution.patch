@@ -1,0 +1,947 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 76cc745..4dcb83e 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2902,6 +2902,11 @@ extern "C" {
+             float                 in_scale,      // 1 = no input scaling
+             float                 in_slope);     // 0 = no input activation
+ 
++    // Only annotated convolutions can use lower precision on supporting CPUs.
++    // Output and accumulation remain F32. Other backends may ignore the hint.
++#define GGML_CONV_DIRECT_1D_MIXED 1
++    GGML_API void ggml_conv_direct_1d_set_mixed(struct ggml_tensor * t);
++
+     // activation ids for ggml_add_act
+     enum ggml_act_type {
+         GGML_ACT_NONE     = 0,
+diff --git a/ggml/src/ggml-cpu/gsv-bf16-time.h b/ggml/src/ggml-cpu/gsv-bf16-time.h
+new file mode 100644
+index 0000000..08d9ef9
+--- /dev/null
++++ b/ggml/src/ggml-cpu/gsv-bf16-time.h
+@@ -0,0 +1,166 @@
++// CPU-only mixed precision convolution. All public tensors and accumulators
++// stay FP32. We pack the operands into ggml's existing work area for each op.
++// Compile just these functions for AVX-512, keeping the rest of ggml portable.
++#pragma once
++#if defined(__AVX2__) && defined(__GNUC__) && defined(__x86_64__) && \
++        ((defined(__clang__) && __clang_major__ >= 15) || (!defined(__clang__) && __GNUC__ >= 11))
++#define GSV_HAS_BF16_TIME 1
++#define GSV_BF16_TIME __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16")))
++
++static bool gsv_bf16_available() {
++    const char * flag = getenv("GSV_V2_CPU");
++    return flag && strcmp(flag, "1") == 0 &&
++           __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
++           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
++           __builtin_cpu_supports("avx512bf16");
++}
++
++GSV_BF16_TIME static inline __m512 gsv_input(__m512 v, float scale, float slope) {
++    if (scale != 1.0f) v = _mm512_mul_ps(v, _mm512_set1_ps(scale));
++    if (slope != 0.0f) {
++        const __m512 z = _mm512_setzero_ps();
++        v = _mm512_fmadd_ps(_mm512_min_ps(v,z), _mm512_set1_ps(slope), _mm512_max_ps(v,z));
++    }
++    return v;
++}
++
++GSV_BF16_TIME static inline __m512i gsv_bf16_zip(__m512 a,__m512 b) {
++    const __m512i perm=_mm512_setr_epi32(
++        0x00100000,0x00110001,0x00120002,0x00130003,0x00140004,0x00150005,0x00160006,0x00170007,
++        0x00180008,0x00190009,0x001a000a,0x001b000b,0x001c000c,0x001d000d,0x001e000e,0x001f000f);
++    return _mm512_permutexvar_epi16(perm,(__m512i)_mm512_cvtne2ps_pbh(b,a));
++}
++template<int TV,int OB>
++GSV_BF16_TIME static __attribute__((noinline))
++void gsv_bf16_tile(const uint32_t * xp,const uint32_t * wp,int pitch,
++                   const float * bias,const float * res,float * out,int OL,int IC,
++                   int OC,int K,int dil,float slope,int first,int last,int stride) {
++    for(int t=first;t<last;t+=TV*16) {
++        for(int o=0;o<OC;o+=OB) {
++            __m512 acc[OB][TV]={};
++            auto * w = wp+o*IC*K/2;
++            for(int c=0;c<IC/2;++c) {
++                auto * x=xp+c*pitch+t;
++                for(int k=0;k<K;++k,w+=OB) {
++                    __m512bh v[TV];
++                    #pragma GCC unroll 4
++                    for(int i=0;i<TV;++i) v[i]=(__m512bh)_mm512_loadu_si512(x+k*dil+i*16);
++                    #pragma GCC unroll 4
++                    for(int j=0;j<OB;++j) {
++                        auto weight=(__m512bh)_mm512_set1_epi32(w[j]);
++                        #pragma GCC unroll 4
++                        for(int i=0;i<TV;++i) acc[j][i]=_mm512_dpbf16_ps(acc[j][i],weight,v[i]);
++                    }
++                }
++            }
++            #pragma GCC unroll 4
++            for(int j=0;j<OB;++j) {
++                __m512 b=_mm512_set1_ps(bias?bias[o+j]:0.f);
++                #pragma GCC unroll 4
++                for(int i=0;i<TV;++i) {
++                    int n=OL-t-i*16;
++                    if(n<=0)continue;
++                    const __mmask16 m=n>=16?0xffff:(1u<<n)-1;
++                    int at=(o+j)*stride+t+i*16;
++                    auto y=_mm512_add_ps(acc[j][i],b);
++                    if(res)y=_mm512_add_ps(y,_mm512_maskz_loadu_ps(m,res+at));
++                    _mm512_mask_storeu_ps(out+at,m,gsv_input(y,1.f,slope));
++                }
++            }
++        }
++    }
++}
++
++// Late residual blocks may have a large, slowly changing offset and very little
++// energy above it. Rounding the offset to BF16 can swamp quiet sounds. Remove
++// the local channel means before packing and restore their contribution in
++// the FP32 bias. Padding consequently represents -mean, including the tail.
++GSV_BF16_TIME static void gsv_bf16_pack(const float * x,uint32_t * xp,int pitch,int T,int stride,int IC,
++                                        int pad,float in_scale,float in_slope,int ith,int nth,float * mean) {
++    for(int c=2*ith;c<IC;c+=2*nth) {
++        auto * dst=xp+c/2*pitch;
++        __m512 a[2]={};
++        if (mean) {
++            for (int j=0;j<2;++j) {
++                for (int t=0;t<T;t+=16) {
++                    const __mmask16 m=T-t>=16?0xffff:(1u<<(T-t))-1;
++                    auto v=_mm512_maskz_loadu_ps(m,x+(c+j)*stride+t);
++                    a[j]=_mm512_add_ps(a[j],gsv_input(v,in_scale,in_slope));
++                }
++                mean[c+j]=_mm512_reduce_add_ps(a[j])/T;
++                a[j]=_mm512_set1_ps(mean[c+j]);
++            }
++        }
++        const auto zero=_mm512_setzero_ps();
++        const uint32_t cell=_mm512_cvtsi512_si32(
++            gsv_bf16_zip(_mm512_sub_ps(zero,a[0]),_mm512_sub_ps(zero,a[1])));
++        std::fill_n(dst,pad,cell);
++        std::fill(dst+pad+T,dst+pitch,cell);
++        for(int t=0;t<T;t+=16) {
++            const __mmask16 m=T-t>=16?0xffff:(1u<<(T-t))-1;
++            const auto v0=gsv_input(_mm512_maskz_loadu_ps(m,x+c*stride+t),in_scale,in_slope);
++            const auto v1=gsv_input(_mm512_maskz_loadu_ps(m,x+(c+1)*stride+t),in_scale,in_slope);
++            _mm512_mask_storeu_epi32(dst+pad+t,m,gsv_bf16_zip(_mm512_sub_ps(v0,a[0]),_mm512_sub_ps(v1,a[1])));
++        }
++    }
++}
++
++template<int TV,int OB>
++GSV_BF16_TIME static bool gsv_bf16_time(const ggml_compute_params * params,const float * x,const float * w,
++                                   const float * b,const float * res,float * out,
++                                   int T,int OL,int IC,int OC,int K,int pad,int dil,
++                                   float slope,float in_scale,float in_slope) {
++    const int ith=params->ith,nth=params->nth;
++    constexpr int width=TV*16;
++    auto * wp=(uint32_t *) params->wdata;
++    auto * xp=wp+OC*IC*K/2;
++    // Limit the working set on long waveforms. The halo is packed from the
++    // adjacent block before applying zero padding at the true signal boundary.
++    constexpr int step=2048;
++    const bool blocked=IC==OC && IC<=64 && K>=3 && T>=step && OL==T && 2*pad==(K-1)*dil;
++    int pitch=((blocked?step:T)+2*pad+width+15)&~15;
++    const size_t words = size_t(OC)*IC*K/2 + size_t(pitch)*(IC/2)*(blocked?nth:1);
++    if (words > params->wsize / sizeof(uint32_t)) return false;
++    if(!blocked)gsv_bf16_pack(x,xp,pitch,T,T,IC,pad,in_scale,in_slope,ith,nth,nullptr);
++    const int N=IC*K;
++    for(int o=ith*OB;o<OC;o+=nth*OB) {
++        for(int j=0;j<OB;++j) {
++            alignas(64) uint16_t tmp[4608];
++            const float * f=w+(o+j)*N;
++            for(int l=0;l<N;l+=16) {
++                // The last 24-channel ProPlus filters have eight elements left.
++                const __mmask16 m=N-l>=16?0xffff:(1u<<(N-l))-1;
++                auto v=_mm512_maskz_loadu_ps(m,f+l);
++                _mm256_store_si256((__m256i *)(tmp+l),(__m256i)_mm512_cvtneps_pbh(v));
++            }
++            uint32_t * packed=wp+o*N/2+j;
++            for(int c=0;c<IC;c+=2) for(int k=0;k<K;++k)
++                packed[(c/2*K+k)*OB]=tmp[c*K+k] | (uint32_t(tmp[(c+1)*K+k])<<16);
++        }
++    }
++    ggml_barrier(params->threadpool);
++    if(blocked) {
++        float mean[64],bias[64];
++        xp+=ith*pitch*(IC/2);
++        for(int start=ith*step;start<T;start+=nth*step) {
++            const int end=std::min(T,start+step);
++            const int lo=std::max(0,start-pad),hi=std::min(T,end+pad);
++            gsv_bf16_pack(x+lo,xp,pitch,hi-lo,T,IC,lo-start+pad,in_scale,in_slope,0,1,mean);
++            for (int o=0;o<OC;++o) {
++                float offset=b?b[o]:0.f;
++                for (int c=0;c<IC;++c) for(int k=0;k<K;++k)
++                    offset+=w[(o*IC+c)*K+k]*mean[c];
++                bias[o]=offset;
++            }
++            gsv_bf16_tile<TV,OB>(xp,wp,pitch,bias,res?res+start:nullptr,out+start,
++                                  end-start,IC,OC,K,dil,slope,0,end-start,T);
++        }
++        return true;
++    }
++    const int tiles=(OL+width-1)/width;
++    gsv_bf16_tile<TV,OB>(xp,wp,pitch,b,res,out,OL,IC,OC,K,dil,slope,
++                          tiles*ith/nth*width,tiles*(ith+1)/nth*width,OL);
++    return true;
++}
++#undef GSV_BF16_TIME
++#endif
+diff --git a/ggml/src/ggml-cpu/gsv-fftbf.h b/ggml/src/ggml-cpu/gsv-fftbf.h
+new file mode 100644
+index 0000000..e244ae3
+--- /dev/null
++++ b/ggml/src/ggml-cpu/gsv-fftbf.h
+@@ -0,0 +1,453 @@
++// 32-point real FFT overlap-save for wide 1D residual convolutions.
++// Each vector lane transforms one window. For dilation d, windows are drawn
++// from the d interleaved streams. DC and Nyquist share bin 0. Weight spectra
++// use the conjugate sign for cross-correlation and include the inverse scale.
++#pragma once
++#ifdef GSV_HAS_BF16_TIME
++namespace gsv_fft {
++#define GSV_FFT __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16")))
++static constexpr float co[17] = {
++    1.f, .98078528040323f,.92387953251129f,.83146961230255f,.70710678118655f,
++    .55557023301960f,.38268343236509f,.19509032201613f,0.f,
++    -.19509032201613f,-.38268343236509f,-.55557023301960f,-.70710678118655f,
++    -.83146961230255f,-.92387953251129f,-.98078528040323f,-1.f};
++static constexpr float si[17] = {
++    0.f,.19509032201613f,.38268343236509f,.55557023301960f,.70710678118655f,
++    .83146961230255f,.92387953251129f,.98078528040323f,1.f,
++    .98078528040323f,.92387953251129f,.83146961230255f,.70710678118655f,
++    .55557023301960f,.38268343236509f,.19509032201613f,0.f};
++
++struct alignas(64) complex_vec { __m512 r, i; };
++template<int M, bool INV> GSV_FFT static inline __attribute__((always_inline))
++void butterflies(complex_vec * x) {
++    #pragma GCC unroll 8
++    for (int j=0;j<16;j+=M) {
++        #pragma GCC unroll 8
++        for (int k=0;k<M/2;++k) {
++            const int f=k*(32/M);
++            auto & a=x[j+k];
++            auto & b=x[j+k+M/2];
++            if (f==0) {
++                auto r=b.r,i=b.i;
++                b.r=_mm512_sub_ps(a.r,r); b.i=_mm512_sub_ps(a.i,i);
++                a.r=_mm512_add_ps(a.r,r); a.i=_mm512_add_ps(a.i,i);
++                continue;
++            }
++            if (f==8) {
++                auto r=b.r,i=b.i;
++                b.r=INV?_mm512_add_ps(a.r,i):_mm512_sub_ps(a.r,i);
++                b.i=INV?_mm512_sub_ps(a.i,r):_mm512_add_ps(a.i,r);
++                a.r=INV?_mm512_sub_ps(a.r,i):_mm512_add_ps(a.r,i);
++                a.i=INV?_mm512_add_ps(a.i,r):_mm512_sub_ps(a.i,r);
++                continue;
++            }
++            const __m512 wr=_mm512_set1_ps(co[f]);
++            const __m512 wi=_mm512_set1_ps(INV?si[f]:-si[f]);
++            const __m512 r=_mm512_fmsub_ps(b.r,wr,_mm512_mul_ps(b.i,wi));
++            const __m512 i=_mm512_fmadd_ps(b.i,wr,_mm512_mul_ps(b.r,wi));
++            b.r=_mm512_sub_ps(a.r,r); b.i=_mm512_sub_ps(a.i,i);
++            a.r=_mm512_add_ps(a.r,r); a.i=_mm512_add_ps(a.i,i);
++        }
++    }
++}
++
++
++template<bool INV> GSV_FFT static inline __attribute__((always_inline))
++void transform16(complex_vec * x) {
++    constexpr int perm[]={0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
++    #pragma GCC unroll 16
++    for(int k=0;k<16;++k) if(perm[k]>k) std::swap(x[k],x[perm[k]]);
++    butterflies<2,INV>(x);
++    butterflies<4,INV>(x);
++    butterflies<8,INV>(x);
++    butterflies<16,INV>(x);
++}
++template<bool INV> GSV_FFT static inline __attribute__((always_inline))
++void split(complex_vec * x) {
++    const __m512 half=_mm512_set1_ps(.5f);
++    const __m512 a=_mm512_add_ps(x[0].r,x[0].i);
++    const __m512 b=_mm512_sub_ps(x[0].r,x[0].i);
++    x[0].r=INV?_mm512_mul_ps(a,half):a;
++    x[0].i=INV?_mm512_mul_ps(b,half):b;
++    #pragma GCC unroll 8
++    for(int k=1;k<=8;++k) {
++        const auto p=x[k], q=x[16-k];
++        const __m512 cr=_mm512_mul_ps(_mm512_add_ps(p.r,q.r),half);
++        const __m512 ci=_mm512_mul_ps(_mm512_sub_ps(p.i,q.i),half);
++        const __m512 dr=_mm512_mul_ps(_mm512_sub_ps(p.r,q.r),half);
++        const __m512 di=_mm512_mul_ps(_mm512_add_ps(p.i,q.i),half);
++        const __m512 w=_mm512_set1_ps(-si[k]),z=_mm512_set1_ps(INV?co[k]:-co[k]);
++        const __m512 r=_mm512_fmsub_ps(dr,w,_mm512_mul_ps(di,z));
++        const __m512 i=_mm512_fmadd_ps(di,w,_mm512_mul_ps(dr,z));
++        x[k]={_mm512_add_ps(cr,r),_mm512_add_ps(ci,i)};
++        x[16-k]={_mm512_sub_ps(cr,r),_mm512_sub_ps(i,ci)};
++    }
++}
++GSV_FFT static inline void forward(complex_vec * x) {
++    transform16<false>(x);
++    split<false>(x);
++}
++GSV_FFT static inline void inverse(complex_vec * x) {
++    split<true>(x);
++    transform16<true>(x);
++}
++
++struct index_block { int pos[16]; };
++
++// Pair adjacent rows, merge groups of four, then combine the 128-bit lanes.
++GSV_FFT static inline __attribute__((always_inline)) void transpose(__m512 (&q)[16]) {
++    #pragma GCC unroll 4
++    for(int i=0;i<16;i+=4) {
++        const auto a=_mm512_unpacklo_ps(q[i],q[i+1]), b=_mm512_unpackhi_ps(q[i],q[i+1]);
++        const auto c=_mm512_unpacklo_ps(q[i+2],q[i+3]), d=_mm512_unpackhi_ps(q[i+2],q[i+3]);
++        q[i]=_mm512_shuffle_ps(a,c,0x44);
++        q[i+1]=_mm512_shuffle_ps(a,c,0xee);
++        q[i+2]=_mm512_shuffle_ps(b,d,0x44);
++        q[i+3]=_mm512_shuffle_ps(b,d,0xee);
++    }
++    #pragma GCC unroll 4
++    for(int i=0;i<4;i++) {
++        const auto a=_mm512_shuffle_f32x4(q[i],q[i+4],0x44);
++        const auto b=_mm512_shuffle_f32x4(q[i],q[i+4],0xee);
++        const auto c=_mm512_shuffle_f32x4(q[i+8],q[i+12],0x44);
++        const auto d=_mm512_shuffle_f32x4(q[i+8],q[i+12],0xee);
++        q[i]=_mm512_shuffle_f32x4(a,c,0x88);
++        q[i+4]=_mm512_shuffle_f32x4(a,c,0xdd);
++        q[i+8]=_mm512_shuffle_f32x4(b,d,0x88);
++        q[i+12]=_mm512_shuffle_f32x4(b,d,0xdd);
++    }
++}
++GSV_FFT static inline void load_contig(complex_vec (&v)[16],const float * src,int M,float slope) {
++    for(int l=0;l<2;l++) {
++        __m512 tmp[16];
++        #pragma GCC unroll 16
++        for(int i=0;i<16;++i)tmp[i]=_mm512_loadu_ps(src+i*M+16*l);
++        transpose(tmp);
++        #pragma GCC unroll 8
++        for(int i=0;i<8;i++) v[l*8+i]={gsv_input(tmp[2*i],1.f,slope),gsv_input(tmp[2*i+1],1.f,slope)};
++    }
++}
++GSV_FFT static inline void store_contig(const complex_vec (&v)[16],const float * res,float * out,
++                                     int M,float slope,__m512 z) {
++    for(int l=0;l<2;l++) {
++        __m512 tmp[16];
++        #pragma GCC unroll 8
++        for(int i=0;i<8;i++) {
++            tmp[2*i]=v[l*8+i].r;
++            tmp[2*i+1]=v[l*8+i].i;
++        }
++        transpose(tmp);
++        __mmask16 m=l ? ((1u<<(M-16))-1u) : 0xffff;
++        #pragma GCC unroll 4
++        for(int i=0;i<16;++i) {
++            __m512 u=_mm512_add_ps(tmp[i],z);
++            int k=i*M+l*16;
++            if(res)u=_mm512_add_ps(u,_mm512_maskz_loadu_ps(m,res+k));
++            _mm512_mask_storeu_ps(out+k,m,gsv_input(u,1.f,slope));
++        }
++    }
++}
++
++// Project a complex number onto three unit vectors separated by 120 degrees.
++// Their pairwise products give both parts of the convolution using three
++// real dot products per frequency. Bin 0 holds independent DC and Nyquist.
++constexpr int TV=3, OB=4, W=16*TV, NF=48;
++GSV_FFT static inline void project(complex_vec a,__m512 (&y)[3],bool dc) {
++    y[0]=a.r;
++    if(dc) {y[1]=a.i;y[2]=_mm512_setzero_ps();return;}
++    auto z=_mm512_mul_ps(_mm512_set1_ps(-0.5f),a.r);
++    const auto s=_mm512_set1_ps(.866025403784438647f);
++    y[1]=_mm512_fmadd_ps(s,a.i,z);
++    y[2]=_mm512_fnmadd_ps(s,a.i,z);
++}
++
++
++GSV_FFT static inline void pack_pair(complex_vec (&v)[2][16],uint32_t * xp,int C,int c0,int group,int t) {
++    for(int f=0;f<16;++f) {
++        __m512 a[3],b[3];
++        project(v[0][f],a,f==0);
++        project(v[1][f],b,f==0);
++        for(int j=0;j<3;++j) {
++            auto * dest=xp+((group*NF+3*f+j)*(C/2)+c0/2)*(16*TV)+t*16;
++            _mm512_storeu_si512(dest,gsv_bf16_zip(a[j],b[j]));
++        }
++    }
++}
++// For dilation D, process D consecutive phase streams together. This keeps
++// the row reads and stores contiguous. D=0 handles independent windows on
++// tails and wide layers, where gathering is cheaper than transposing.
++template<int D>
++GSV_FFT static void pack_group(const float * x,uint32_t * xp,const index_block * map,int T,int C,
++                                int K,int dil,int c0,float in_slope,int base,int n) {
++    const int pad=(K/2)*dil,M=33-K;
++    for(int q=base;q<base+n;q+=(D?D:1)) for(int t=0;t<TV;++t) {
++        if constexpr(D==0) {
++            complex_vec v[2][16];
++            const auto & ids=map[q*TV+t];
++            const bool edge=ids.pos[0]<pad || ids.pos[15]-pad+31*dil>=T;
++            for(int l=0;l<2;++l) {
++                const float * src=x+(c0+l)*T;
++                if (dil==1 && !edge) load_contig(v[l],src+ids.pos[0]-pad,M,in_slope);
++                else for(int j=0;j<16;++j) {
++                    auto ir=_mm512_add_epi32(_mm512_loadu_si512(ids.pos),_mm512_set1_epi32(j*2*dil-pad));
++                    auto ii=_mm512_add_epi32(ir,_mm512_set1_epi32(dil));
++                    auto high=_mm512_set1_epi32(T);
++                    __mmask16 mr=edge?_mm512_cmplt_epu32_mask(ir,high):0xffff;
++                    __mmask16 mi=edge?_mm512_cmplt_epu32_mask(ii,high):0xffff;
++                    v[l][j].r=gsv_input(_mm512_mask_i32gather_ps(_mm512_setzero_ps(),mr,ir,src,4),1.f,in_slope);
++                    v[l][j].i=gsv_input(_mm512_mask_i32gather_ps(_mm512_setzero_ps(),mi,ii,src,4),1.f,in_slope);
++                }
++                forward(v[l]);
++            }
++            pack_pair(v,xp,C,c0,q,t);
++        } else {
++            const int start=map[q*TV+t].pos[0]-pad;
++            __m512 flat[2][32*D];
++            for(int j=0;j<2;++j) {
++                auto * s=x+(c0+j)*T;
++                for(int l=0;l<D*2;++l) {
++                    __m512 z[16];
++                    const int offs=start+16*l;
++                    if(offs>=0 && offs+15*M*D+16<=T) {
++                        #pragma GCC unroll 16
++                        for(int i=0;i<16;++i)z[i]=_mm512_loadu_ps(s+offs+i*M*D);
++                    } else {
++                        for(int i=0;i<16;++i) {
++                            const int at=offs+i*M*D;
++                            alignas(64) float v[16]={};
++                            for(int k=0;k<16;++k)if(at+k>=0 && at+k<T)v[k]=s[at+k];
++                            z[i]=_mm512_load_ps(v);
++                        }
++                    }
++                    transpose(z);
++                    for(int i=0;i<16;++i)flat[j][16*l+i]=gsv_input(z[i],1.f,in_slope);
++                }
++            }
++            for(int p=0;p<D;++p) {
++                complex_vec v[2][16];
++                for(int j=0;j<2;++j) {
++                    #pragma GCC unroll 16
++                    for(int i=0;i<16;++i)v[j][i]={flat[j][2*i*D+p],flat[j][(2*i+1)*D+p]};
++                    forward(v[j]);
++                }
++                pack_pair(v,xp,C,c0,q+p,t);
++            }
++        }
++    }
++}
++GSV_FFT static void weight(const float * w,uint32_t * wp,int C,int K,int o0,const float * mat) {
++    const auto offs=_mm512_mullo_epi32(_mm512_set1_epi32(C/2*OB*3),_mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
++    const auto s=_mm512_set1_ps(.866025403784438647f);
++    for(int o=0;o<OB;++o) {
++        for(int c=0;c<C;c+=2) {
++            __m512 v[2][3];
++            for(int j=0;j<2;++j) {
++                auto * ws=w+((o+o0)*C+c+j)*K;
++                auto a=_mm512_setzero_ps(),b=a;
++                for(int k=0;k<K;++k) {
++                    auto t=_mm512_set1_ps(ws[k]);
++                    a=_mm512_fmadd_ps(t,_mm512_loadu_ps(mat+k*32),a);
++                    b=_mm512_fmadd_ps(t,_mm512_loadu_ps(mat+k*32+16),b);
++                }
++                auto z=_mm512_mul_ps(a,_mm512_set1_ps(-0.5f));
++                v[j][0]=a;
++                v[j][1]=_mm512_mask_mov_ps(_mm512_fmadd_ps(s,b,z),1,b);
++                v[j][2]=_mm512_maskz_mov_ps(0xfffe,_mm512_fnmadd_ps(s,b,z));
++            }
++            for(int j=0;j<3;++j)
++                _mm512_i32scatter_epi32(wp+(j*C/2+c/2)*OB+o,offs,gsv_bf16_zip(v[0][j],v[1][j]),4);
++        }
++    }
++}
++
++GSV_FFT static __attribute__((noinline)) void calc(const uint32_t * xp,const uint32_t * wp,int group,int C,
++                                                        complex_vec (&y)[OB][TV][16]) {
++    for(int f=0;f<16;++f) {
++        __m512 p[3][OB][TV];
++        #pragma GCC unroll 1
++        for(int j=0;j<3;++j) {
++            __m512 sum[OB][TV]={};
++            const uint32_t * xq=xp+(group*NF+3*f+j)*(C/2)*TV*16;
++            const uint32_t * wq=wp+(3*f+j)*(C/2)*OB;
++            for(int c=0;c<C;c+=2,xq+=TV*16,wq+=OB) {
++                __m512bh x[TV];
++                #pragma GCC unroll 6
++                for(int t=0;t<TV;++t)x[t]=(__m512bh)_mm512_loadu_si512(xq+16*t);
++                #pragma GCC unroll 8
++                for(int o=0;o<OB;++o) {
++                    auto a=(__m512bh)_mm512_set1_epi32(wq[o]);
++                    #pragma GCC unroll 6
++                    for(int t=0;t<TV;++t)sum[o][t]=_mm512_dpbf16_ps(sum[o][t],a,x[t]);
++                }
++            }
++            for(int o=0;o<OB;o++)for(int t=0;t<TV;t++)p[j][o][t]=sum[o][t];
++        }
++        for(int o=0;o<OB;++o)for(int t=0;t<TV;++t) {
++            auto a=p[0][o][t],b=p[1][o][t],d=p[2][o][t];
++            if(f) {
++                auto re=_mm512_fmsub_ps(_mm512_set1_ps(2.f),a,_mm512_add_ps(b,d));
++                y[o][t][f].r=_mm512_mul_ps(_mm512_set1_ps(2.f/3),re);
++                y[o][t][f].i=_mm512_mul_ps(_mm512_set1_ps(1.1547005383792515f),_mm512_sub_ps(d,b));
++            } else y[o][t][f]={a,b};
++        }
++    }
++
++    for(int o=0;o<OB;++o)for(int t=0;t<TV;++t)inverse(y[o][t]);
++}
++template<int D>
++GSV_FFT static __attribute__((noinline)) void emit(const uint32_t * xp,const uint32_t * wp,const index_block * map,
++                                  const float * bias,const float * res,float * out,
++                                  int T,int C,int K,int dil,float slope,int g,int oc0) {
++    const int M=33-K;
++    complex_vec y[OB][TV][16];
++    if constexpr(D==0) {
++        calc(xp,wp,g,C,y);
++        for(int o=0;o<OB;++o) {
++            auto z=_mm512_set1_ps(bias?bias[oc0+o]:0.f);
++            auto * r=res?res+(oc0+o)*T:nullptr;
++            auto * dest=out+(oc0+o)*T;
++            for(int t=0;t<TV;++t) {
++                const int pos=map[g*TV+t].pos[0];
++                if(dil==1 && pos+M*16<=T) {
++                    store_contig(y[o][t],r?r+pos:nullptr,dest+pos,M,slope,z);
++                } else {
++                    auto ix=_mm512_loadu_si512(map[g*TV+t].pos);
++                    for(int j=0;j<M;++j) {
++                        auto idx=_mm512_add_epi32(ix,_mm512_set1_epi32(j*dil));
++                        auto m=_mm512_cmplt_epu32_mask(idx,_mm512_set1_epi32(T));
++                        auto & a=y[o][t][j/2];
++                        __m512 u=_mm512_add_ps(j%2?a.i:a.r,z);
++                        if(r)u=_mm512_add_ps(u,_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,idx,r,4));
++                        _mm512_mask_i32scatter_ps(dest,m,idx,gsv_input(u,1.f,slope),4);
++                    }
++                }
++            }
++        }
++    } else {
++        __m512 flat[OB][TV][32*D];
++        for(int p=0;p<D;++p) {
++            calc(xp,wp,g+p,C,y);
++            for(int o=0;o<OB;++o)for(int t=0;t<TV;++t) {
++                for(int j=0;j<16;++j) {
++                    flat[o][t][2*j*D+p]=y[o][t][j].r;
++                    flat[o][t][(2*j+1)*D+p]=y[o][t][j].i;
++                }
++            }
++        }
++        for(int o=0;o<OB;++o) {
++            const auto b=_mm512_set1_ps(bias?bias[oc0+o]:0.f);
++            for(int t=0;t<TV;++t) {
++                int pos=(oc0+o)*T+map[g*TV+t].pos[0];
++                for(int l=0;l<M*D;l+=16) {
++                    __m512 v[16];
++                    #pragma GCC unroll 16
++                    for(int j=0;j<16;++j)v[j]=flat[o][t][l+j];
++                    transpose(v);
++                    __mmask16 m=M*D-l>=16?0xffffu:(1u<<(M*D-l))-1;
++                    #pragma GCC unroll 4
++                    for(int i=0;i<16;++i) {
++                        auto z=_mm512_add_ps(v[i],b);
++                        int k=pos+i*M*D+l;
++                        if(res)z=_mm512_add_ps(z,_mm512_maskz_loadu_ps(m,res+k));
++                        _mm512_mask_storeu_ps(out+k,m,gsv_input(z,1.f,slope));
++                    }
++                }
++            }
++        }
++    }
++}
++GSV_FFT static bool convolution_bf16(const ggml_compute_params * params,const float * x,const float * w,
++                                    const float * b,const float * res,float * out,
++                                    int T,int C,int K,int dil,float slope,float in_slope) {
++    const int nth=params->nth, ith=params->ith;
++    const int M=33-K;
++    const int blocks=(((T+M*dil-1)/(M*dil))*dil+W-1)/W;
++    // Reuse the direct-convolution work area. For short inputs the spectra
++    // of all filters may not fit. Process groups of output channels in turn.
++    const size_t xsize=size_t(W)*(NF*(C/2)+1);
++    const size_t wsize=size_t(C/2)*NF*OB;
++    const size_t available=params->wsize/sizeof(uint32_t);
++    if (available < xsize+wsize) return false;
++    const int max_channels=std::min<size_t>(C/OB,(available-xsize)/wsize);
++    const int passes=(C/OB+max_channels-1)/max_channels;
++    const int cap=(C/OB+passes-1)/passes;
++    int batch=std::min<size_t>(blocks,(available-cap*wsize)/xsize);
++    const int ds=(dil==3 || dil==5) && C<=192 && batch>=dil ? dil:1;
++    if (batch<blocks && ds>1) batch-=batch%ds;
++    auto * wq=(uint32_t *)params->wdata;
++    auto * map=(index_block *)(wq+wsize*cap);
++    auto * xp=(uint32_t *)(map+batch*TV);
++    float mat[32*11];
++    for(int k=0;k<K;++k)for(int f=0;f<16;++f) {
++        const int a=f*k%32;
++        mat[k*32+f]=co[a>16?32-a:a]/16;
++        mat[k*32+16+f]=(f==0?(k%2?-1.f:1.f):(a>16?-si[32-a]:si[a]))/16;
++    }
++    // If all transformed weights fit, partition time between tasks.
++    // Send each packed panel directly to the product before it leaves L2.
++    if(C<=192 && cap==C/OB && batch>=nth*ds && blocks>=nth*ds) {
++        const int lead=ds==1?0:T/(W*M)/ds*ds;
++        const int groups=lead/ds;
++        const int total=groups+blocks-lead;
++        auto * tilemap=map+ith*TV*ds;
++        auto * panel=xp+size_t(ith)*ds*TV*16*NF*(C/2);
++        for(int o=ith;o<cap;o+=nth)
++            weight(w,wq+o*wsize,C,K,o*OB,mat);
++        ggml_barrier(params->threadpool);
++        for(int g=total*ith/nth;g<total*(ith+1)/nth;++g) {
++            const bool interleaved=g<groups;
++            const int parts=interleaved?ds:1;
++            const int base=interleaved?g*ds:g-groups+lead;
++            for(int i=0;i<parts*W;++i) {
++                const int j=i+base*W;
++                tilemap[i/16].pos[i%16]=interleaved?(g*W+j%W)*M*ds+i/W:j/dil*(M*dil)+j%dil;
++            }
++            for(int c=0;c<C;c+=2) {
++                if(parts==3)pack_group<3>(x,panel,tilemap,T,C,K,dil,c,in_slope,0,3);
++                else if(parts==5)pack_group<5>(x,panel,tilemap,T,C,K,dil,c,in_slope,0,5);
++                else pack_group<0>(x,panel,tilemap,T,C,K,dil,c,in_slope,0,1);
++            }
++            for(int o=0;o<cap;++o) {
++                auto * wt=wq+o*wsize;
++                if(parts==3)emit<3>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
++                else if(parts==5)emit<5>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
++                else emit<0>(panel,wt,tilemap,b,res,out,T,C,K,dil,slope,0,o*OB);
++            }
++        }
++        return true;
++    }
++    for (int start=0;start<C/OB;start+=cap) {
++        int count=std::min(cap,C/OB-start);
++        for (int o=ith;o<count;o+=nth)
++            weight(w,wq+o*wsize,C,K,(start+o)*OB,mat);
++        for(int first=0;first<blocks;first+=batch) {
++            const int n=std::min(batch,blocks-first);
++            const int lead=ds==1?0:std::min(n/ds,(T/(W*M)-first)/ds)*ds;
++            if(ith==0)for(int i=0;i<n*W;++i) {
++                int j=i+first*W;
++                map[i/16].pos[i%16]=i<lead*W?(j/(W*ds)*W+j%W)*M*ds+j/W%ds:j/dil*(M*dil)+j%dil;
++            }
++            ggml_barrier(params->threadpool);
++            for(int c=ith*2;c<C;c+=nth*2) {
++                if(ds==3)pack_group<3>(x,xp,map,T,C,K,dil,c,in_slope,0,lead);
++                if(ds==5)pack_group<5>(x,xp,map,T,C,K,dil,c,in_slope,0,lead);
++                pack_group<0>(x,xp,map,T,C,K,dil,c,in_slope,lead,n-lead);
++            }
++            ggml_barrier(params->threadpool);
++            const int groups=lead/ds;
++            const int total=(groups+n-lead)*count;
++            for(int j=total*ith/nth;j<total*(ith+1)/nth;++j) {
++                const int z=j/count,o=j%count,oc0=(start+o)*OB;
++                auto * wt=wq+o*wsize;
++                if(z>=groups)emit<0>(xp,wt,map,b,res,out,T,C,K,dil,slope,z-groups+lead,oc0);
++                else if(ds==3)emit<3>(xp,wt,map,b,res,out,T,C,K,dil,slope,z*3,oc0);
++                else if(ds==5)emit<5>(xp,wt,map,b,res,out,T,C,K,dil,slope,z*5,oc0);
++            }
++            if(first+batch<blocks || start+cap<C/OB)ggml_barrier(params->threadpool);
++        }
++    }
++    return true;
++}
++#undef GSV_FFT
++}
++#endif
+diff --git a/ggml/src/ggml-cpu/gsv-winograd.h b/ggml/src/ggml-cpu/gsv-winograd.h
+new file mode 100644
+index 0000000..8ab0a83
+--- /dev/null
++++ b/ggml/src/ggml-cpu/gsv-winograd.h
+@@ -0,0 +1,217 @@
++// F(4,3) computes four stride-one outputs from six samples. Packing two
++// channels per dword keeps the input transform and weight transform in FP32,
++// with one BF16 rounding per operand before the dot products.
++#pragma once
++#ifdef GSV_HAS_BF16_TIME
++#include <array>
++namespace gsv_win {
++#define GSV_WIN __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16")))
++// Reciprocal interpolation points reduce cancellation at the two ends.
++static constexpr float pa=2.f/3, pb=1.5f, aa=pa*pa, bb=pb*pb;
++static constexpr int TV=3, OB=8, W=16*TV, F=6;
++
++// For odd dilation D the four outputs at k*D (mod 4) occupy distinct
++// residue classes. Each lane starts a transform four samples after its
++// neighbor. The last few outputs belong to the beginning of the next tile.
++template<int D,int J>
++GSV_WIN static inline __m512 pick(__m512 (&v)[4],__m512 extra,float slope) {
++    constexpr int p=J*D, k=p%4;
++    alignas(64) static constexpr auto indices=[]() {
++        std::array<int,16> out{};
++        for(int i=0;i<16;i++) {
++            const int j=i+p/4;
++            const int tail=4*(j-16)+k;
++            // Extra samples 16,17,21 are in unused slots 2,3,7.
++            out[i]=j<16 ? (j%4)*4+j/4 : 16+(tail>=16?tail-14:tail);
++        }
++        return out;
++    }();
++    return gsv_input(_mm512_permutex2var_ps(v[k],_mm512_load_si512(indices.data()),extra),1.f,slope);
++}
++
++template<int D,int R>
++GSV_WIN static inline __m512 rotate(__m512 (&a)[4]) {
++    constexpr int k=(R*D)%4;
++    alignas(64) static constexpr auto indices=[]() {
++        std::array<int,16> out{};
++        for(int i=0;i<16;i++)out[i]=((i%4)*4+i/4+16-k*D/4)%16;
++        return out;
++    }();
++    return _mm512_permutexvar_ps(_mm512_load_si512(indices.data()),a[k]);
++}
++
++template<int D>
++GSV_WIN static inline void transform(const float * s,int T,int pos,float slope,__m512 (&v)[F]) {
++    // Odd d permutes the four output residue classes modulo four.
++    // Lane i consumes x[pos + 4*i + d*(j-1)] for j=0..5.
++    if(pos>=D && pos+60+4*D<T) {
++        const float * src=s+pos-D;
++        auto a=_mm512_loadu_ps(src),b=_mm512_loadu_ps(src+16);
++        auto c=_mm512_loadu_ps(src+32),f=_mm512_loadu_ps(src+48);
++        auto ab=_mm512_shuffle_ps(a,b,0x44),ab2=_mm512_shuffle_ps(a,b,0xee);
++        auto cd=_mm512_shuffle_ps(c,f,0x44),cd2=_mm512_shuffle_ps(c,f,0xee);
++        __m512 t[4]={_mm512_shuffle_ps(ab,cd,0x88),_mm512_shuffle_ps(ab,cd,0xdd),
++                     _mm512_shuffle_ps(ab2,cd2,0x88),_mm512_shuffle_ps(ab2,cd2,0xdd)};
++        auto z=_mm512_maskz_loadu_ps((1u<<std::min(16,5*D-3))-1,src+64);
++        v[0]=pick<D,0>(t,z,slope); v[1]=pick<D,1>(t,z,slope);
++        v[2]=pick<D,2>(t,z,slope); v[3]=pick<D,3>(t,z,slope);
++        // Only the last two taps can reuse lanes 2, 3 and 7.
++        if constexpr(D==5)z=_mm512_mask_loadu_ps(z,0x8c,src+78);
++        v[4]=pick<D,4>(t,z,slope); v[5]=pick<D,5>(t,z,slope);
++    } else {
++        for(int j=0;j<F;++j) {
++            auto ix=_mm512_add_epi32(_mm512_set1_epi32(pos+(j-1)*D),
++                                      _mm512_setr_epi32(0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60));
++            __mmask16 m=_mm512_cmplt_epu32_mask(ix,_mm512_set1_epi32(T));
++            v[j]=gsv_input(_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,ix,s,4),1,slope);
++        }
++    }
++    const auto aq=_mm512_set1_ps(aa), bq=_mm512_set1_ps(bb);
++    const auto sum=_mm512_set1_ps(aa+bb);
++    auto even_a=_mm512_fnmadd_ps(bq,v[2],v[4]);
++    auto odd_a=_mm512_fnmadd_ps(bq,v[1],v[3]);
++    auto even_b=_mm512_fnmadd_ps(aq,v[2],v[4]);
++    auto odd_b=_mm512_fnmadd_ps(aq,v[1],v[3]);
++    v[0]=_mm512_fnmadd_ps(sum,v[2],_mm512_add_ps(v[0],v[4]));
++    v[5]=_mm512_fnmadd_ps(sum,v[3],_mm512_add_ps(v[1],v[5]));
++    v[1]=_mm512_fmadd_ps(_mm512_set1_ps(pa),odd_a,even_a);
++    v[2]=_mm512_fnmadd_ps(_mm512_set1_ps(pa),odd_a,even_a);
++    v[3]=_mm512_fmadd_ps(_mm512_set1_ps(pb),odd_b,even_b);
++    v[4]=_mm512_fnmadd_ps(_mm512_set1_ps(pb),odd_b,even_b);
++}
++template<int D>
++GSV_WIN static void pack_x(const float * x,int T,int C,int blocks,int c0,float slope,uint32_t * xp,int origin) {
++    for(int n=0;n<blocks;++n)for(int t=0;t<TV;++t) {
++        __m512 v[2][F];
++        int pos=((n+origin)*TV+t)*64-(D-1)*3;
++        transform<D>(x+c0*T,T,pos,slope,v[0]);
++        transform<D>(x+(c0+1)*T,T,pos,slope,v[1]);
++        for(int j=0;j<F;++j)
++            _mm512_storeu_si512(xp+((n*F+j)*(C/2)+c0/2)*W+16*t,gsv_bf16_zip(v[0][j],v[1][j]));
++    }
++}
++
++GSV_WIN static void pack_w(const float * w,int C,uint32_t * wp) {
++    for(int o=0;o<OB;++o) for(int c=0;c<C;c+=32) {
++        __m512 v[2][F];
++        for(int p=0;p<2;++p) {
++            auto idx=_mm512_add_epi32(_mm512_set1_epi32(c+p),_mm512_setr_epi32(0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30));
++            auto m=_mm512_cmplt_epi32_mask(idx,_mm512_set1_epi32(C));
++            auto off=_mm512_mullo_epi32(_mm512_set1_epi32(3),idx);
++            auto x=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,off,w+o*C*3,4);
++            auto y=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,off,w+o*C*3+1,4);
++            auto z=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,off,w+o*C*3+2,4);
++            auto u=_mm512_fmadd_ps(_mm512_set1_ps(aa),z,x);
++            auto v2=_mm512_fmadd_ps(_mm512_set1_ps(bb),z,x);
++            auto sa=_mm512_set1_ps(1.f/(2*aa*(aa-bb)));
++            auto sb=_mm512_set1_ps(1.f/(2*bb*(bb-aa)));
++            v[p][0]=x;
++            v[p][1]=_mm512_mul_ps(sa,_mm512_fmadd_ps(_mm512_set1_ps(pa),y,u));
++            v[p][2]=_mm512_mul_ps(sa,_mm512_fnmadd_ps(_mm512_set1_ps(pa),y,u));
++            v[p][3]=_mm512_mul_ps(sb,_mm512_fmadd_ps(_mm512_set1_ps(pb),y,v2));
++            v[p][4]=_mm512_mul_ps(sb,_mm512_fnmadd_ps(_mm512_set1_ps(pb),y,v2));
++            v[p][5]=z;
++        }
++        auto io=_mm512_mullo_epi32(_mm512_set1_epi32(OB),_mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
++        auto mask=_mm512_cmplt_epi32_mask(io,_mm512_set1_epi32(OB*(C-c)/2));
++        for(int j=0;j<F;++j)
++            _mm512_mask_i32scatter_epi32(wp+(j*C+c)/2*OB+o,mask,io,gsv_bf16_zip(v[0][j],v[1][j]),4);
++    }
++}
++
++template<int D>
++GSV_WIN static inline void store(const __m512 * m,const float * r,float * y,int T,int pos,__m512 b,float slope) {
++    __m512 a[4],z[4];
++    auto s=_mm512_add_ps(m[1],m[2]),q=_mm512_sub_ps(m[1],m[2]);
++    auto l=_mm512_add_ps(m[3],m[4]), h=_mm512_sub_ps(m[3],m[4]);
++    a[0]=_mm512_add_ps(m[0],_mm512_add_ps(s,l));
++    a[1]=_mm512_fmadd_ps(_mm512_set1_ps(pb),h,_mm512_mul_ps(_mm512_set1_ps(pa),q));
++    a[2]=_mm512_fmadd_ps(_mm512_set1_ps(bb),l,_mm512_mul_ps(_mm512_set1_ps(aa),s));
++    a[3]=_mm512_add_ps(m[5],_mm512_fmadd_ps(_mm512_set1_ps(pb*bb),h,_mm512_mul_ps(_mm512_set1_ps(pa*aa),q)));
++    auto v0=rotate<D,0>(a),v1=rotate<D,1>(a),v2=rotate<D,2>(a),v3=rotate<D,3>(a);
++    auto a0=_mm512_unpacklo_ps(v0,v1),a1=_mm512_unpackhi_ps(v0,v1);
++    auto a2=_mm512_unpacklo_ps(v2,v3),a3=_mm512_unpackhi_ps(v2,v3);
++    z[0]=_mm512_shuffle_ps(a0,a2,0x44);z[1]=_mm512_shuffle_ps(a0,a2,0xee);
++    z[2]=_mm512_shuffle_ps(a1,a3,0x44);z[3]=_mm512_shuffle_ps(a1,a3,0xee);
++    // For D=3, indices 1,2,5 are supplied by the preceding tile.
++    // For D=5 those positions are 1,2,3,6,7,11.
++    constexpr int tail=D==1?0:(D==3?0x26:0x8ce);
++    constexpr int chunks=D==1?4:5;
++    if (pos>=0 && pos+16*chunks<=T) {
++        for(int j=0;j<chunks;++j) {
++            __mmask16 m=j==0?(0xffff^tail):j==4?tail:0xffff;
++            auto u=_mm512_add_ps(b,z[j%4]);
++            if(r)u=_mm512_add_ps(u,_mm512_loadu_ps(r+pos+j*16));
++            _mm512_mask_storeu_ps(y+pos+j*16,m,gsv_input(u,1,slope));
++        }
++    } else {
++        for(int j=0;j<chunks;++j) {
++            const int q=pos+j*16;
++            if(q>=T)break;
++            __mmask16 m=j==0?(0xffff^tail):j==4?tail:0xffff;
++            alignas(64) float tmp[16];
++            _mm512_store_ps(tmp,_mm512_add_ps(b,z[j%4]));
++            for(int l=0;l<16;++l)if((m>>l)&1 && q+l>=0 && q+l<T) {
++                float a=tmp[l]+(r?r[q+l]:0);
++                y[q+l]=a<0&&slope!=0.f?a*slope:a;
++            }
++        }
++    }
++}
++
++template<int D>
++GSV_WIN static __attribute__((noinline)) void tile(const uint32_t * xp,const uint32_t * wp,int T,int C,
++        const float * bias,const float * res,float * out,float slope,int n) {
++    __m512 u[OB][TV][F];
++    for(int j=0;j<F;++j) {
++        __m512 acc[OB][TV]={};
++        auto x=xp+j*C/2*W;
++        auto w=wp+j*C/2*OB;
++        for(int c=0;c<C/2;++c,x+=W,w+=OB) {
++            __m512bh v[TV];
++            #pragma GCC unroll 8
++            for (int i=0;i<TV;++i) v[i]=(__m512bh)_mm512_loadu_si512(x+i*16);
++            #pragma GCC unroll 8
++            for(int o=0;o<OB;++o) {
++                auto z=(__m512bh)_mm512_set1_epi32(w[o]);
++                #pragma GCC unroll 8
++                for(int t=0;t<TV;++t)acc[o][t]=_mm512_dpbf16_ps(acc[o][t],z,v[t]);
++            }
++        }
++        for(int o=0;o<OB;++o)for(int t=0;t<TV;++t)u[o][t][j]=acc[o][t];
++    }
++    for(int o=0;o<OB;++o) {
++        auto b=_mm512_set1_ps(bias?bias[o]:0.);
++        for(int t=0;t<TV;++t)store<D>(u[o][t],res?res+o*T:nullptr,out+o*T,T,(n*TV+t)*64-(D-1)*3,b,slope);
++    }
++}
++
++template<int D>
++GSV_WIN static bool convolution(const ggml_compute_params * params,const float * x,const float * w,const float * b,
++                                const float * r,float * y,int T,int C,float slope,float in_slope) {
++    const int ith=params->ith,nth=params->nth;
++    int blocks=(T+(D-1)*3+4*W-1)/(4*W);
++    // Each task produces a local strip, using these same weights for
++    // all output channels before reusing its portion of the work buffer.
++    constexpr int strip = 4;
++    const size_t xs=size_t(W)*F*C/2,ws=size_t(C)*C*F/2;
++    const size_t cap=params->wsize/sizeof(uint32_t);
++    if(cap<ws+xs*nth)return false;
++    const int batch=std::min<size_t>(strip,(cap-ws)/xs/nth);
++    auto * wp=(uint32_t *)params->wdata;
++    auto * xp=wp+ws+ith*batch*xs;
++    for(int o=ith*OB;o<C;o+=nth*OB)pack_w(w+o*C*3,C,wp+o*C/2*F);
++    ggml_barrier(params->threadpool);
++    const int last=blocks*(ith+1)/nth;
++    for(int first=blocks*ith/nth;first<last;first+=batch) {
++        const int n=std::min(batch,last-first);
++        for(int c=0;c<C;c+=2)pack_x<D>(x,T,C,n,c,in_slope,xp,first);
++        for(int j=0;j<n;++j)
++            for(int o=0;o<C;o+=OB)
++                tile<D>(xp+j*xs,wp+o*C/2*F,T,C,b?b+o:nullptr,r?r+o*T:nullptr,y+o*T,slope,first+j);
++    }
++    return true;
++}
++#undef GSV_WIN
++}
++#endif
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 6d0e8bf..9e6cf3f 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11796,6 +11796,10 @@ static void gsv_time_conv(const float * x, const float * w, const float * bias,
+ }
+ #endif
+ 
++#include "gsv-bf16-time.h"
++#include "gsv-fftbf.h"
++#include "gsv-winograd.h"
++
+ void ggml_compute_forward_conv_direct_1d(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -11850,6 +11854,31 @@ void ggml_compute_forward_conv_direct_1d(
+     const float * r_data = has_res ? (const float *) res->data : nullptr;
+           float * o_data = (float *) dst->data;
+ 
++#ifdef GSV_HAS_BF16_TIME
++    // Narrow guard keeps unusual layouts, activation types (including tanh)
++    // and very short inputs on the original FP32 path.
++    if (ggml_get_op_params_i32(dst, 7) && !params->use_ref &&
++        K >= 1 && K <= 11 && IC > 0 && IC <= 1024 && IC % 2 == 0 &&
++        OC > 0 && OC <= 4096 && OC % 4 == 0 && KP <= 4608 &&
++        T >= 192 && T <= 2097152 && T <= INT32_MAX/IC && OL > 0 && OL <= INT32_MAX/OC &&
++        pad >= 0 && pad <= 40 && dil > 0 && dil <= 5 && slope >= 0.f &&
++        in_scale > 0.f && in_slope >= 0.f && ggml_is_contiguous(w) &&
++        (!has_res || ggml_is_contiguous(res)) && gsv_bf16_available()) {
++        if (IC == OC && IC % 16 == 0 && IC >= 48 && IC <= 384 && T == OL && T >= 2048 &&
++            K == 3 && pad == dil && (dil == 1 || dil == 3 || dil == 5) && in_scale == 1.f) {
++            auto win = dil == 1 ? gsv_win::convolution<1> : dil == 3 ? gsv_win::convolution<3> : gsv_win::convolution<5>;
++            if (win(params, x_data, w_data, b_data, r_data, o_data, T, IC, slope, in_slope)) return;
++        }
++        if (IC == OC && IC % 16 == 0 && IC <= 384 && T == OL && T >= 2048 &&
++            pad == dil*(K/2) && in_scale == 1.f &&
++            (K == 11 || K == 7) && IC >= (dil == 1 ? 32 : 48) &&
++            gsv_fft::convolution_bf16(params, x_data, w_data, b_data, r_data, o_data,
++                                      T, IC, K, dil, slope, in_slope)) return;
++        if (gsv_bf16_time<4,4>(params, x_data, w_data, b_data, r_data, o_data,
++                                T, OL, IC, OC, K, pad, dil, slope, in_scale, in_slope)) return;
++    }
++#endif
++
+     // phase 1 (parallel, disjoint): pack W^T columns, bias, and the
+     // zero-padded X copy (removes all boundary clamping from phase 2)
+     {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index e9823ae..5f23b34 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6524,6 +6524,11 @@ struct ggml_tensor * ggml_conv_direct_1d(
+ // full-featured variant: optional residual add (epilogue) and optional input
+ // scaling/leaky (applied while packing the padded X copy in work data, so the
+ // standalone SCALE / LEAKY_RELU producers of x can be skipped bit-identically)
++void ggml_conv_direct_1d_set_mixed(struct ggml_tensor * t) {
++    GGML_ASSERT(t->op == GGML_OP_CONV_DIRECT_1D);
++    ggml_set_op_params_i32(t, 7, 1);
++}
++
+ struct ggml_tensor * ggml_conv_direct_1d_fused(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * w,
+@@ -6559,10 +6564,10 @@ struct ggml_tensor * ggml_conv_direct_1d_fused(
+ 
+     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, OL, OC);
+ 
+-    // op_params layout (7 x int32):
++    // op_params layout (8 x int32):
+     //   [0] pad, [1] dil, [2] leaky_slope (f32), [3] has_bias,
+-    //   [4] in_scale (f32), [5] in_slope (f32), [6] has_res
+-    int32_t params[7] = { pad, dil };
++    //   [4] in_scale (f32), [5] in_slope (f32), [6] has_res, [7] allow mixed precision
++    int32_t params[8] = { pad, dil };
+     memcpy(&params[2], &leaky_slope, sizeof(float));
+     params[3] = bias != NULL;
+     memcpy(&params[4], &in_scale, sizeof(float));

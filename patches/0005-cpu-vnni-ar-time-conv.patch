@@ -1,0 +1,383 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,8 +11,14 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#include <cstdlib>
+ #include <vector>
+ 
++static inline bool gsv_fast_ar(const ggml_compute_params * params) {
++    const char * mode = std::getenv("GSV_VNNI");
++    return !params->use_ref && mode && mode[0] == '1' && !mode[1];
++}
++
+ // ggml_compute_forward_dup
+ 
+ static void ggml_compute_forward_dup_same_cont(
+@@ -67,6 +73,26 @@
+     const int ir0 = dr * ith;
+     const int ir1 = MIN(ir0 + dr, nr);
+ 
++#if defined(__F16C__)
++    // Strided K/V views still have contiguous elements within each head.
++    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16 &&
++        ne00 == 32 && ne0 == 32 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
++        nb00 == sizeof(float) && nb0 == sizeof(ggml_fp16_t) && gsv_fast_ar(params)) {
++        for (int64_t b = 0; b < ne3; ++b) {
++            for (int64_t r = ir0; r < ir1; ++r) {
++                for (int64_t h = 0; h < ne2; ++h) {
++                    const float * src = (const float *)((const char *)src0->data + b*nb03 + r*nb01 + h*nb02);
++                    ggml_fp16_t * out = (ggml_fp16_t *)((char *)dst->data + b*nb3 + r*nb1 + h*nb2);
++                    for (int d = 0; d < 32; d += 8) {
++                        _mm_storeu_si128((__m128i *)(out+d), _mm256_cvtps_ph(_mm256_loadu_ps(src+d), _MM_FROUND_TO_NEAREST_INT));
++                    }
++                }
++            }
++        }
++        return;
++    }
++#endif
++
+     // case: type & row size equal
+     if (src0->type == dst->type &&
+         ne00 == ne0 &&
+@@ -9165,6 +9191,10 @@
+     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
+ 
+     int ith = params->ith;
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
++    const bool head32 = DK == 32 && DV == 32 && k->type == GGML_TYPE_F16 &&
++                        v->type == GGML_TYPE_F16 && gsv_fast_ar(params);
++#endif
+ 
+     for (int ir = ir0; ir < ir1; ++ir) {
+         // q indices
+@@ -9206,6 +9236,17 @@
+         // loop over n_kv and n_head_kv
+         // ref: https://arxiv.org/pdf/2112.05682.pdf
+ 
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
++        // Keep the 32-wide query in registers and batch independent QK dots.
++        // The softmax and value updates still visit keys in their original order.
++        __m256 q32[4];
++        float scores[8];
++        int64_t score_end = ic_start;
++        if (head32) {
++            for (int d = 0; d < 4; ++d)
++                q32[d] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(Q_q + d*8)));
++        }
++#endif
+         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+             if (mv == -INFINITY) {
+@@ -9214,8 +9255,28 @@
+ 
+             float s; // KQ value
+ 
+-            const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
+-            kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
++            if (head32) {
++                if (ic >= score_end) {
++                    score_end = std::min<int64_t>(ic + 8, ic_end);
++                    for (int64_t row = ic; row < score_end; ++row) {
++                        const char * key = (const char *)k->data + row*nbk1 + ik2*nbk2 + ik3*nbk3;
++                        __m256 p[4];
++                        for (int d = 0; d < 4; ++d)
++                            p[d] = _mm256_mul_ps(q32[d], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(key+d*16))));
++                        const __m256 u = _mm256_add_ps(_mm256_add_ps(p[0], p[2]), _mm256_add_ps(p[1], p[3]));
++                        const __m128 t = _mm_add_ps(_mm256_castps256_ps128(u), _mm256_extractf128_ps(u, 1));
++                        const __m128 v2 = _mm_hadd_ps(t, t);
++                        scores[row % 8] = _mm_cvtss_f32(_mm_hadd_ps(v2, v2));
++                    }
++                }
++                s = scores[ic % 8];
++            } else
++#endif
++            {
++                const char * k_data = (const char *) k->data + (ic*nbk1 + ik2*nbk2 + ik3*nbk3);
++                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
++            }
+ 
+             s = s*scale; // scale KQ value
+ 
+@@ -9246,7 +9307,14 @@
+                 }
+ 
+                 // V += v*expf(s - M)
+-                ggml_vec_mad_f16(DV, VKQ16, (const ggml_fp16_t *) v_data, vs);
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
++                if (head32) {
++                    ggml_vec_mad_f16(32, VKQ16, (const ggml_fp16_t *) v_data, vs);
++                } else
++#endif
++                {
++                    ggml_vec_mad_f16(DV, VKQ16, (const ggml_fp16_t *) v_data, vs);
++                }
+             } else {
+                 if (s > M) {
+                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
+@@ -9396,6 +9464,9 @@
+ 
+     static constexpr int Q_TILE_SZ  = ggml_fa_tile_config::Q;
+     static constexpr int KV_TILE_SZ = ggml_fa_tile_config::KV;
++#if defined(__AVX2__) && defined(__F16C__)
++    const bool fast_mask = mask && gsv_fast_ar(params);
++#endif
+ 
+     int ir = ir0;
+     while (ir < ir1) {
+@@ -9471,7 +9542,19 @@
+                 bool can_skip = true;
+                 for (int tq = 0; tq < tile_rows; tq++) {
+                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+-                    for (int tk = 0; tk < kv_tile; tk++) {
++                    int tk = 0;
++#if defined(__AVX2__) && defined(__F16C__)
++                    if (fast_mask) {
++                        const __m256 neg_inf = _mm256_set1_ps(-INFINITY);
++                        for (; tk + 8 <= kv_tile; tk += 8) {
++                            const __m128i half = _mm_loadu_si128((const __m128i *)(mp_row + ic + tk));
++                            const __m256 v = _mm256_mul_ps(_mm256_set1_ps(slope), _mm256_cvtph_ps(half));
++                            _mm256_storeu_ps(mask32 + tq*KV_TILE_SZ + tk, v);
++                            can_skip &= _mm256_movemask_ps(_mm256_cmp_ps(v, neg_inf, _CMP_EQ_OQ)) == 255;
++                        }
++                    }
++#endif
++                    for (; tk < kv_tile; tk++) {
+                         mask32[tq * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                         if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+                             can_skip = false;
+@@ -11465,6 +11548,20 @@
+     const int64_t i0 = dr * params->ith;
+     const int64_t i1 = MIN(i0 + dr, n);
+ 
++    // Split at bias-row boundaries so the ReLU loop has no integer divides.
++    if (act == 1 && gsv_fast_ar(params)) {
++        for (int64_t i = i0; i < i1;) {
++            const int64_t col = i % ne0;
++            const int64_t end = i + MIN(ne0 - col, i1 - i);
++            const float * bias = bd + col;
++            for (; i < end; ++i) {
++                const float v = ad[i] + *bias++;
++                dd[i] = v > 0.0f ? v : 0.0f;
++            }
++        }
++        return;
++    }
++
+     for (int64_t i = i0; i < i1; ++i) {
+         const float v = ad[i] + bd[i % ne0];
+         float o = v;
+@@ -11648,39 +11745,50 @@
+ #endif
+ 
+ #if defined(__AVX2__) && defined(__GNUC__) && defined(__x86_64__)
+-// Vectorize over time. One 32-sample window feeds eight output channels.
+-__attribute__((target("avx512f"),noinline))
++// Vectorize over time, preserving ic then k order for every output.
++__attribute__((target("avx512f,fma"), noinline))
+ static void gsv_time_conv(const float * x, const float * w, const float * bias,
+                           const float * res, float * out, int64_t lo, int64_t hi,
+-                          int64_t L, int64_t OL, int64_t IC, int64_t OC, int64_t K,
+-                          int64_t dil, float slope) {
+-    for (int64_t t = lo; t < hi; t += 32) {
+-        for (int64_t o = 0; o < OC; o += 8) {
+-            __m512 a[8] = {}, b[8] = {};
++                          int64_t L, int64_t OL, int64_t IC, int64_t OC,
++                          int64_t K, int64_t dil, float slope) {
++    constexpr int TV = 6, OB = 4, TW = TV * 16;
++    for (int64_t t = lo; t < hi; t += TW) {
++        for (int64_t o = 0; o + OB <= OC; o += OB) {
++            __m512 acc[TV][OB] = {};
+             const float * wp = w;
+             for (int64_t ic = 0; ic < IC; ++ic) {
+                 const float * xp = x + ic*L + t;
+                 for (int64_t k = 0; k < K; ++k, wp += OC) {
+-                    __m512 x0 = _mm512_loadu_ps(xp + k*dil);
+-                    __m512 x1 = _mm512_loadu_ps(xp + k*dil + 16);
+-                    #pragma GCC unroll 8
+-                    for (int j = 0; j < 8; ++j) {
+-                        __m512 v = _mm512_set1_ps(wp[o+j]);
+-                        a[j] = _mm512_fmadd_ps(x0, v, a[j]);
+-                        b[j] = _mm512_fmadd_ps(x1, v, b[j]);
++                    __m512 xv[TV];
++                    #pragma GCC unroll 16
++                    for (int v = 0; v < TV; ++v) {
++                        xv[v] = _mm512_loadu_ps(xp + k*dil + v*16);
+                     }
++                    #pragma GCC unroll 16
++                    for (int j = 0; j < OB; ++j) {
++                        __m512 wv = _mm512_set1_ps(wp[o+j]);
++                        #pragma GCC unroll 16
++                        for (int v = 0; v < TV; ++v) {
++                            acc[v][j] = _mm512_fmadd_ps(xv[v], wv, acc[v][j]);
++                        }
++                    }
+                 }
+             }
+-            for (int j = 0; j < 8; ++j) {
+-                for (int h = 0; h < 2; ++h) {
+-                    const int64_t at = (o+j)*OL + t + h*16;
+-                    __m512 v = _mm512_add_ps(h ? b[j] : a[j], _mm512_set1_ps(bias[o+j]));
+-                    if (res) v = _mm512_add_ps(v, _mm512_loadu_ps(res + at));
++            #pragma GCC unroll 16
++            for (int j = 0; j < OB; ++j) {
++                const __m512 bv = _mm512_set1_ps(bias[o+j]);
++                #pragma GCC unroll 16
++                for (int v = 0; v < TV; ++v) {
++                    const int64_t at = (o+j)*OL + t + v*16;
++                    __m512 y = _mm512_add_ps(acc[v][j], bv);
++                    if (res) y = _mm512_add_ps(y, _mm512_loadu_ps(res + at));
+                     if (slope != 0.f) {
+                         const __m512 zero = _mm512_setzero_ps();
+-                        v = _mm512_fmadd_ps(_mm512_set1_ps(slope), _mm512_min_ps(v, zero), _mm512_max_ps(v, zero));
++                        y = _mm512_fmadd_ps(_mm512_set1_ps(slope),
++                                        _mm512_min_ps(y, zero),
++                                        _mm512_max_ps(y, zero));
+                     }
+-                    _mm512_storeu_ps(out + at, v);
++                    _mm512_storeu_ps(out + at, y);
+                 }
+             }
+         }
+@@ -11812,9 +11920,9 @@
+ #if defined(__AVX2__)
+ #if defined(__GNUC__) && defined(__x86_64__)
+     const char * time_conv = getenv("GSV_TIME_CONV");
+-    if (OC >= 64 && OC == OCp && slope >= 0.f && __builtin_cpu_supports("avx512f") &&
++    if (OC >= 16 && OC == OCp && slope >= 0.f && __builtin_cpu_supports("avx512f") &&
+         time_conv && strcmp(time_conv, "1") == 0) {
+-        // 96 samples are an integer number of both 32- and 6-wide tiles.
++        // Each 96-sample window spans sixteen reference tiles.
+         // Leave the original scalar tail (bias before reduction) unchanged.
+         const int64_t end = tb0 + ((std::min(tb1, OL/TB) - tb0) / 16) * 16;
+         gsv_time_conv(Xp, Wt, bp, has_res ? r_data : nullptr, o_data,
+diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -3862,6 +3862,95 @@
+     const int nth;
+ };
+ #endif
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__)
++// Pair columns in the two halves of each ZMM. Keep eight independent AVX2
++// partial sums per result and the original block order and reduction.
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vnni"),noinline))
++static void gsv_q8_prefill(const ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
++                           const block_q8_0 * A, int64_t lda, const block_q8_0 * B, int64_t ldb,
++                           float * C, int64_t ldc) {
++    constexpr int R = 4, N = 4;
++    const int64_t lo = m / R * params->ith / params->nth * R;
++    const int64_t hi = m / R * (params->ith+1) / params->nth * R;
++    const __m512i offset = _mm512_set1_epi8(-128);
++    // Each panel pairs eight activation columns. dpbusd takes unsigned
++    // weights, so remove the 128 offset in each group of four products.
++    struct packed { __m512i x, fix; __m512 scale; } panel[64][N];
++    for (int64_t block = lo; block < hi; block += 128) {
++        const int64_t end = block + 128 < hi ? block + 128 : hi;
++        for (int64_t j = 0; j < n; j += 2*N) {
++            for (int64_t l = 0; l < k; ++l) {
++                for (int t = 0; t < N; ++t) {
++                    const block_q8_0 & a = B[(j+2*t < n ? j+2*t : j)*ldb+l];
++                    const block_q8_0 & b = B[(j+2*t+1 < n ? j+2*t+1 : j)*ldb+l];
++                    const __m256i x = _mm256_loadu_si256((const __m256i *)a.qs);
++                    const __m256i y = _mm256_loadu_si256((const __m256i *)b.qs);
++                    packed & z = panel[l][t];
++                    z.x = _mm512_inserti64x4(_mm512_castsi256_si512(x), y, 1);
++                    z.scale = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(_cvtsh_ss(a.d)), _mm512_set1_ps(_cvtsh_ss(b.d)));
++                    z.fix = _mm512_sub_epi32(_mm512_setzero_si512(),
++                            _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, z.x));
++                }
++            }
++            for (int64_t i = block; i < end; i += R) {
++                __m512 acc[N][R] = {};
++                for (int64_t l = 0; l < k; ++l) {
++                    #pragma GCC unroll 8
++                    for (int r = 0; r < R; ++r) {
++                        const block_q8_0 & a = A[(i+r)*lda+l];
++                        __m512i wa = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *)a.qs));
++                        wa = _mm512_xor_si512(wa, offset);
++                        const __m512 sa = _mm512_set1_ps(_cvtsh_ss(a.d));
++                        #pragma GCC unroll 8
++                        for (int t = 0; t < N; ++t) {
++                            const packed & z = panel[l][t];
++                            __m512i dot = _mm512_dpbusd_epi32(z.fix, wa, z.x);
++                            acc[t][r] = _mm512_fmadd_ps(_mm512_mul_ps(sa, z.scale),
++                                                        _mm512_cvtepi32_ps(dot), acc[t][r]);
++                        }
++                    }
++                }
++                for (int t = 0; t < N && j+2*t < n; ++t) {
++                    for (int r = 0; r < R; ++r) {
++                        C[(j+2*t)*ldc+i+r] = hsum(_mm512_castps512_ps256(acc[t][r]));
++                        if (j+2*t+1 < n) C[(j+2*t+1)*ldc+i+r] = hsum(_mm512_extractf32x8_ps(acc[t][r], 1));
++                    }
++                }
++            }
++        }
++    }
++}
++
++// Reuse the activation scale and sign correction across all weight rows.
++__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni"),noinline))
++static void gsv_q8_decode(const ggml_compute_params * params, int64_t m, int64_t k,
++                          const block_q8_0 * A, int64_t lda, const block_q8_0 * B, float * C) {
++    const int64_t lo = m * params->ith / params->nth;
++    const int64_t hi = m * (params->ith+1) / params->nth;
++    const __m256i offset = _mm256_set1_epi8(-128);
++    __m256i x[64], fix[64];
++    __m256 sx[64];
++    for (int l = 0; l < k; ++l) {
++        x[l] = _mm256_loadu_si256((const __m256i *)B[l].qs);
++        fix[l] = _mm256_sub_epi32(_mm256_setzero_si256(),
++                    _mm256_dpbusd_epi32(_mm256_setzero_si256(), offset, x[l]));
++        sx[l] = _mm256_set1_ps(unhalf(B[l].d));
++    }
++    for (int64_t i = lo; i < hi; ++i) {
++        __m256 acc = _mm256_setzero_ps();
++        #pragma GCC unroll 8
++        for (int l = 0; l < k; ++l) {
++            const block_q8_0 & a = A[i*lda+l];
++            const __m256i w = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)a.qs), offset);
++            const __m256i dot = _mm256_dpbusd_epi32(fix[l], w, x[l]);
++            const __m256 d = _mm256_mul_ps(_mm256_set1_ps(_cvtsh_ss(a.d)), sx[l]);
++            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(dot), acc);
++        }
++        C[i] = hsum(acc);
++    }
++}
++#endif
++
+ #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__)
+ // Widen two of the AVX2 kernel's four 8-lane accumulators per register.
+ // The final reduction must follow GGML_F32x8_REDUCE, including the two hadds.
+@@ -3949,6 +4038,26 @@
+     assert(ldc >= m);
+     assert(params->nth > 0);
+     assert(params->ith < params->nth);
++
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__)
++    // Require dynamically quantized activations ([-127,127]). Pre-quantized
++    // input may contain -128, whose sign flip differs in the AVX2 kernel.
++    if (Atype == GGML_TYPE_Q8_0 && Btype == GGML_TYPE_Q8_0 && Ctype == GGML_TYPE_F32 &&
++        B == params->wdata && m % 8 == 0 && (n == 1 || n >= 4) && k <= 64 &&
++        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vnni") &&
++        __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
++        const char * fast = std::getenv("GSV_VNNI");
++        if (fast && fast[0] == '1' && !fast[1]) {
++            if (n == 1) {
++                gsv_q8_decode(params, m, k, (const block_q8_0 *)A, lda, (const block_q8_0 *)B, (float *)C);
++                return true;
++            }
++            gsv_q8_prefill(params, m, n, k, (const block_q8_0 *)A, lda,
++                           (const block_q8_0 *)B, ldb, (float *)C, ldc);
++            return true;
++        }
++    }
++#endif
+ 
+     // only enable sgemm for prompt processing
+ #if !defined(__MMA__)

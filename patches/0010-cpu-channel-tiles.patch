@@ -1,0 +1,463 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index 03f9a93..a8ae330 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -91,6 +91,21 @@ extern "C" {
+     GGML_BACKEND_API void ggml_cpu_conv_direct_1d_use_cache(
+         struct ggml_tensor * conv, struct ggml_tensor * cache);
+ 
++    // CPU-only Q8 residual blocks. Allocate and pack this cache in the
++    // same order as above. It is only valid for the tiled convolution.
++    // Keep intermediate tensors in [16, T, C/16] order across layers.
++#define GGML_CPU_CONV_DIRECT_1D_TILES 1
++    GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(
++        struct ggml_context * ctx, const struct ggml_tensor * w);
++    GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(
++        struct ggml_context * ctx, struct ggml_tensor * x);
++    GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_from_tiles(
++        struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * add);
++    GGML_BACKEND_API struct ggml_tensor * ggml_cpu_conv_direct_1d_tiled(
++        struct ggml_context * ctx, struct ggml_tensor * w, struct ggml_tensor * cache,
++        struct ggml_tensor * x, struct ggml_tensor * bias, struct ggml_tensor * res,
++        int dilation, float slope, float in_slope);
++
+     GGML_BACKEND_API int ggml_cpu_has_sse3       (void);
+     GGML_BACKEND_API int ggml_cpu_has_ssse3      (void);
+     GGML_BACKEND_API int ggml_cpu_has_avx        (void);
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+new file mode 100644
+index 0000000..9439f52
+--- /dev/null
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -0,0 +1,265 @@
++// 32-point overlap-save with the same transforms and quantization as
++// gsv_fft. Consecutive lanes now hold 16 distinct channels of one sample.
++// Keep this layout across a whole residual block to avoid re-transposing
++// every window at both the forward FFT and the inverse FFT.
++#pragma once
++#ifdef GSV_HAS_BF16_TIME
++namespace gsv_channel_tiles {
++using namespace gsv_fft;
++#define GSV_TILE __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,avx512vnni")))
++
++constexpr int outputs = 32;
++constexpr int rows = outputs / OB;
++
++static bool supported(const ggml_tensor * w) {
++    return w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && (w->ne[0] == 7 || w->ne[0] == 11) &&
++           w->ne[1] == w->ne[2] && w->ne[3] == 1 && w->ne[1] >= 64 && w->ne[1] <= 384 && w->ne[1] % outputs == 0 &&
++           gsv_bf16_available() && __builtin_cpu_supports("avx512vnni");
++}
++
++// Cache rows differ from the standard layout by shape as well as order.
++// Put all 32 output channels for a given group of input bytes together.
++static void reorder(uint32_t * data, int C) {
++    const size_t stride = packed_stride(C, true);
++    std::vector<uint32_t> tmp(rows * stride);
++    for (int o = 0; o < C; o += outputs) {
++        auto * dst = data + (o / OB) * stride;
++        memcpy(tmp.data(), dst, tmp.size() * sizeof(uint32_t));
++        for (size_t j = 0; j < stride; j += OB)
++            for (int r = 0; r < rows; ++r) {
++                memcpy(dst, tmp.data() + r * stride + j, OB * sizeof(uint32_t));
++                dst += OB;
++            }
++    }
++}
++
++template <bool REV> GSV_TILE static void permute(ggml_tensor * dst, int ith, int nth, void *) {
++    auto * src = dst->src[0];
++    int T = REV ? dst->ne[0] : src->ne[0], C = REV ? dst->ne[1] : src->ne[1];
++    auto * x = (const float *)src->data;
++    auto * y = (float *)dst->data;
++    auto * r = dst->src[1] ? (const float *)dst->src[1]->data : nullptr;
++    for (int c = 16 * ith; c < C; c += 16 * nth)
++        for (int t = 0; t < T; t += 16) {
++            if (t + 16 > T) {
++                for (int j = 0; j < T - t; ++j)
++                    for (int l = 0; l < 16; ++l) {
++                        int a = (c + l) * T + t + j, b = c * T + 16 * (t + j) + l;
++                        if constexpr (REV)
++                            y[a] = r ? r[a] + x[b] : x[b];
++                        else
++                            y[b] = x[a];
++                    }
++                continue;
++            }
++            __m512 a[16];
++#pragma GCC unroll 16
++            for (int j = 0; j < 16; ++j) {
++                int pos = REV ? c * T + 16 * (t + j) : (c + j) * T + t;
++                a[j] = _mm512_loadu_ps(x + pos);
++            }
++            transpose(a);
++#pragma GCC unroll 16
++            for (int j = 0; j < 16; ++j) {
++                int pos = REV ? (c + j) * T + t : c * T + 16 * (t + j);
++                if constexpr (REV)
++                    if (r) a[j] = _mm512_add_ps(a[j], _mm512_loadu_ps(r + pos));
++                _mm512_storeu_ps(y + pos, a[j]);
++            }
++        }
++}
++
++// Start at an utterance-aligned tile, zero-padding only the signal edges.
++GSV_TILE static __attribute__((noinline)) void pack(const float * x, int T, int C, int K, int dil, int shift,
++                                                    int start, int n, float slope, uint32_t * xp) {
++    const int M = 33 - K;
++    for (int c = 0; c < C; c += 16)
++        for (int j = 0; j < n; ++j) {
++            const int base = (j + start) / dil * (M * dil) + (j + start) % dil - (K / 2) * dil - shift;
++            const float * src = x + c * T;
++            complex_vec v[16];
++            if (base >= 0 && base + 31 * dil < T) {
++                for (int i = 0; i < 16; ++i) {
++                    auto a = _mm512_loadu_ps(src + (base + 2 * i * dil) * 16);
++                    auto b = _mm512_loadu_ps(src + (base + (2 * i + 1) * dil) * 16);
++                    v[i] = {gsv_input(a, 1.f, slope), gsv_input(b, 1.f, slope)};
++                }
++            } else {
++                for (int i = 0; i < 16; ++i) {
++                    int t = base + 2 * i * dil;
++                    v[i].r = t >= 0 && t < T ? gsv_input(_mm512_loadu_ps(src + t * 16), 1.f, slope)
++                                             : _mm512_setzero_ps();
++                    v[i].i = t + dil >= 0 && t + dil < T
++                                     ? gsv_input(_mm512_loadu_ps(src + (t + dil) * 16), 1.f, slope)
++                                     : _mm512_setzero_ps();
++                }
++            }
++            forward(v);
++            for (int i = 0; i < 16; ++i) {
++                __m512 p[3];
++                project(v[i], p, i == 0);
++                for (int k = 0; k < (i ? 3 : 2); ++k) {
++                    auto * w = xp + ((3 * i + k) * n + j) * C / 2 + c / 2;
++                    _mm256_storeu_si256((__m256i *)w, (__m256i)_mm512_cvtneps_pbh(p[k]));
++                }
++            }
++        }
++}
++
++// DC and Nyquist stay in BF16. Each other row shrinks in place to
++// C signed bytes (biased by 128 for dpbusd) and one FP32 scale.
++GSV_TILE static __attribute__((noinline)) void quant(uint32_t * xp, int C, int n) {
++    for (int f = 3; f < NF; ++f)
++        for (int j = 0; j < n; ++j) {
++            auto * src = xp + (f * n + j) * C / 2;
++            auto * dst = xp + 3 * n * (C / 2) + ((f - 3) * n + j) * (C / 4 + 1);
++            auto u = _mm256_setzero_si256();
++            for (int i = 0; i < C; i += 16) {
++                auto a = _mm256_loadu_si256((const __m256i *)(src + i / 2));
++                u = _mm256_max_epu16(u, _mm256_and_si256(a, _mm256_set1_epi16(0x7fff)));
++            }
++            __m512i p = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u), 16);
++            auto max = _mm512_castsi512_ps(_mm512_set1_epi32(_mm512_reduce_max_epi32(p)));
++            auto scale = safe_inv(max);
++            for (int i = 0; i < C; i += 16) {
++                auto a = _mm256_loadu_si256((const __m256i *)(src + i / 2));
++                auto b = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(a), 16));
++                auto q = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(b, scale)));
++                _mm_storeu_si128((__m128i *)(dst + i / 4), _mm_xor_si128(q, _mm_set1_epi8(-128)));
++            }
++            dst[C / 4] = _mm512_cvtsi512_si32(_mm512_castps_si512(max * _mm512_set1_ps(1.f / 127)));
++        }
++}
++
++// A dot product consumes 4 input channels at a time. Broadcast a
++// group of activations to all output channels and reuse each weight
++// vector across H time windows.
++template <int V, int H>
++GSV_TILE static inline __attribute__((always_inline)) void dot8n(const uint32_t * xq, const uint32_t * wq, int C,
++                                                                 __m512 (&p)[V][H]) {
++    __m512i acc[V][H];
++    int row = C / 4 + 1;
++    for (int o = 0; o < V; ++o)
++        for (int t = 0; t < H; ++t)
++            acc[o][t] = _mm512_loadu_si512(wq + (C / 4 * V + o) * 16);
++    for (int c = 0; c < C / 4; ++c) {
++        __m512i w[V];
++#pragma GCC unroll 6
++        for (int o = 0; o < V; ++o)
++            w[o] = _mm512_loadu_si512(wq + (c * V + o) * 16);
++#pragma GCC unroll 8
++        for (int t = 0; t < H; ++t) {
++            auto a = _mm512_set1_epi32(xq[c + t * row]);
++#pragma GCC unroll 6
++            for (int o = 0; o < V; ++o)
++                acc[o][t] = _mm512_dpbusd_epi32(acc[o][t], a, w[o]);
++        }
++    }
++    for (int o = 0; o < V; ++o) {
++        auto a = _mm512_castsi512_ps(_mm512_loadu_si512(wq + ((C / 4 + 1) * V + o) * 16));
++        for (int t = 0; t < H; ++t) {
++            auto b = _mm512_castsi512_ps(_mm512_set1_epi32(xq[t * row + C / 4]));
++            p[o][t] = _mm512_mul_ps(_mm512_cvtepi32_ps(acc[o][t]), _mm512_mul_ps(a, b));
++        }
++    }
++}
++
++template <int V, int H>
++GSV_TILE static __attribute__((noinline)) void calc(const uint32_t * xp, const uint32_t * wp, int C, int n, int j,
++                                                    complex_vec (&y)[V][H][16]) {
++    for (int f = 0; f < 16; ++f) {
++        __m512 p[3][V][H];
++        for (int r = 0; r < (f ? 3 : 2); ++r) {
++            if (f) {
++                auto * xq = xp + 3 * (C / 2) * n + ((3 * f + r - 3) * n + j) * (C / 4 + 1);
++                auto * wq = wp + (3 * (C / 2) + (3 * f + r - 3) * (C / 4 + 2)) * V * 16;
++                dot8n<V, H>(xq, wq, C, p[r]);
++                continue;
++            }
++            auto * xq = xp + (r * n + j) * (C / 2);
++            auto * wq = wp + r * (C / 2) * V * 16;
++            __m512 v[V][H] = {};
++            for (int c = 0; c < C / 2; ++c) {
++                __m512bh w[V];
++#pragma GCC unroll 6
++                for (int o = 0; o < V; ++o)
++                    w[o] = (__m512bh)_mm512_loadu_si512(wq + (c * V + o) * 16);
++#pragma GCC unroll 8
++                for (int t = 0; t < H; ++t) {
++                    auto a = (__m512bh)_mm512_set1_epi32(xq[c + t * (C / 2)]);
++#pragma GCC unroll 6
++                    for (int o = 0; o < V; ++o)
++                        v[o][t] = _mm512_dpbf16_ps(v[o][t], w[o], a);
++                }
++            }
++            for (int o = 0; o < V; ++o)
++                for (int t = 0; t < H; ++t)
++                    p[r][o][t] = v[o][t];
++        }
++        for (int o = 0; o < V; ++o)
++            for (int t = 0; t < H; ++t) {
++                auto a = p[0][o][t], b = p[1][o][t];
++                if (f) {
++                    auto d = p[2][o][t];
++                    auto re = _mm512_fmsub_ps(_mm512_set1_ps(2.f), a, _mm512_add_ps(b, d));
++                    y[o][t][f].r = _mm512_mul_ps(_mm512_set1_ps(2.f / 3), re);
++                    y[o][t][f].i = _mm512_mul_ps(_mm512_set1_ps(1.1547005383792515f), _mm512_sub_ps(d, b));
++                } else
++                    y[o][t][f] = {a, b};
++            }
++    }
++    for (int o = 0; o < V; ++o)
++        for (int t = 0; t < H; ++t)
++            inverse(y[o][t]);
++}
++
++GSV_TILE static void run(const ggml_compute_params * params, const float * x, const float * b, const float * res,
++                         float * out, int T, int C, int K, int dil, float slope, float in_slope,
++                         const uint32_t * cache, int origin) {
++    constexpr int V = outputs / 16, H = 6;
++    const int strip = C >= 320 ? 8 : C >= 128 ? 2 : 4;
++    int S = packed_stride(C, true);
++    int M = 33 - K, shift = origin % (M * dil);
++    int blocks = (((T + shift + M * dil - 1) / (M * dil)) * dil + H - 1) / H;
++    // The ordinary convolution workspace includes C*T floats.
++    // Even the shortest accepted signal has room for a complete strip.
++    const size_t words = size_t(H) * NF * (C / 2);
++    const size_t capacity = params->wsize / sizeof(uint32_t) / words;
++    GGML_ASSERT(capacity > 0);
++    int workers = std::min<size_t>(capacity, std::min(blocks, params->nth));
++    if (params->ith >= workers) return;
++    const int batch = std::min<size_t>(strip, capacity / workers);
++    auto * panel = (uint32_t *)params->wdata + words * batch * params->ith;
++    int first = blocks * params->ith / workers, limit = blocks * (params->ith + 1) / workers;
++    for (int start = first; start < limit; start += batch) {
++        int n = H * std::min(limit - start, batch);
++        pack(x, T, C, K, dil, shift, start * H, n, in_slope, panel);
++        quant(panel, C, n);
++        for (int o = 0; o < C; o += V * 16)
++            for (int j = 0; j < n; j += H) {
++                complex_vec y[V][H][16];
++                calc<V, H>(panel, cache + (o / OB) * S, C, n, j, y);
++                for (int h = 0; h < V; ++h) {
++                    int c = o + 16 * h;
++                    auto z = b ? _mm512_loadu_ps(b + c) : _mm512_setzero_ps();
++                    for (int l = 0; l < H; ++l) {
++                        int q = start * H + j + l;
++                        int at = (q / dil) * (M * dil) + q % dil - shift;
++                        for (int i = 0; i < M; i += 2) {
++                            for (int k = 0; k < 2; ++k) {
++                                int t = at + (i + k) * dil;
++                                if (t < 0 || t >= T) continue;
++                                auto a = (k ? y[h][l][i / 2].i : y[h][l][i / 2].r) + z;
++                                if (res) a += _mm512_loadu_ps(res + c * T + t * 16);
++                                _mm512_storeu_ps(out + c * T + t * 16, gsv_input(a, 1.f, slope));
++                            }
++                        }
++                    }
++                }
++            }
++    }
++}
++
++#undef GSV_TILE
++} // namespace gsv_channel_tiles
++#endif
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 96433dd..c26673e 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11798,6 +11798,7 @@ static void gsv_time_conv(const float * x, const float * w, const float * bias,
+ 
+ #include "gsv-bf16-time.h"
+ #include "gsv-fftbf.h"
++#include "gsv-channel-tiles.h"
+ #include "gsv-winograd.h"
+ 
+ #ifdef GSV_HAS_BF16_TIME
+@@ -11830,6 +11831,12 @@ static bool gsv_cache_shape(const ggml_tensor * cache, int c, bool quantize) {
+            cache->ne[0] == (int64_t)gsv_fft::packed_stride(c,quantize) &&
+            cache->ne[1] == c/gsv_fft::OB && cache->ne[2] == 1 && cache->ne[3] == 1;
+ }
++
++static bool gsv_tile_cache_shape(const ggml_tensor * cache, int c) {
++    return cache && cache->type == GGML_TYPE_I32 && ggml_is_contiguous(cache) &&
++           cache->ne[0] == (int64_t)gsv_fft::packed_stride(c,true)*gsv_channel_tiles::rows &&
++           cache->ne[1] == c/gsv_channel_tiles::outputs && cache->ne[2] == 1 && cache->ne[3] == 1;
++}
+ #endif
+ 
+ struct ggml_tensor * ggml_cpu_conv_direct_1d_cache(
+@@ -11848,15 +11855,34 @@ struct ggml_tensor * ggml_cpu_conv_direct_1d_cache(
+     return nullptr;
+ }
+ 
++struct ggml_tensor * ggml_cpu_conv_direct_1d_tile_cache(ggml_context * ctx, const ggml_tensor * w) {
++#ifdef GSV_HAS_BF16_TIME
++    if (ctx && gsv_channel_tiles::supported(w)) {
++        const int c = (int)w->ne[1];
++        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, gsv_fft::packed_stride(c, true)*gsv_channel_tiles::rows,
++                                         c/gsv_channel_tiles::outputs);
++        const gsv_filter_id id{(uintptr_t)w, 0, (int)w->ne[0]};
++        memcpy(cache->op_params, &id, sizeof(id));
++        return cache;
++    }
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(w);
++#endif
++    return nullptr;
++}
++
+ bool ggml_cpu_conv_direct_1d_pack(ggml_tensor * cache, const ggml_tensor * w) {
+ #ifdef GSV_HAS_BF16_TIME
+     if (!gsv_cached_filter(cache,w,false) || !cache->data || !w->data || !gsv_can_cache(w,false) ||
+         (w->buffer && !ggml_backend_buffer_is_host(w->buffer)) ||
+         (cache->buffer && !ggml_backend_buffer_is_host(cache->buffer))) return false;
+     const int c = (int)w->ne[1];
+-    const bool quantize = gsv_cache_shape(cache,c,true);
++    const bool tiled = gsv_tile_cache_shape(cache,c);
++    const bool quantize = tiled || gsv_cache_shape(cache,c,true);
++    if (tiled && !gsv_channel_tiles::supported(w)) return false;
+     if (!(quantize ? gsv_can_cache(w,true) : gsv_cache_shape(cache,c,false))) return false;
+     gsv_fft::prepare((const float *)w->data,(uint32_t *)cache->data,c,(int)w->ne[0],quantize);
++    if (tiled) gsv_channel_tiles::reorder((uint32_t *)cache->data,c);
+     const gsv_filter_id id{(uintptr_t)w,(uintptr_t)w->data,(int)w->ne[0]};
+     memcpy(cache->op_params,&id,sizeof(id));
+     return true;
+@@ -11870,12 +11896,75 @@ void ggml_cpu_conv_direct_1d_use_cache(ggml_tensor * conv, ggml_tensor * cache)
+     GGML_ASSERT(conv && conv->op == GGML_OP_CONV_DIRECT_1D);
+     conv->src[4] = nullptr;
+ #ifdef GSV_HAS_BF16_TIME
+-    if (gsv_cached_filter(cache,conv->src[0],true)) conv->src[4] = cache;
++    if (gsv_cached_filter(cache,conv->src[0],true) && !gsv_tile_cache_shape(cache,(int)conv->src[0]->ne[1]))
++        conv->src[4] = cache;
+ #else
+     GGML_UNUSED(cache);
+ #endif
+ }
+ 
++#ifdef GSV_HAS_BF16_TIME
++static bool gsv_tile_input(const ggml_tensor * t) {
++    return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == 16 &&
++           t->ne[1] >= 2048 && t->ne[1] <= 2097152 && t->ne[2] >= 4 && t->ne[2] <= 24 &&
++           t->ne[2] % 2 == 0 && t->ne[3] == 1;
++}
++#endif
++
++ggml_tensor * ggml_cpu_conv_direct_1d_to_tiles(ggml_context * ctx, ggml_tensor * x) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!ctx || !x || x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) ||
++        x->ne[0] < 2048 || x->ne[0] > 2097152 || x->ne[1] < 64 || x->ne[1] > 384 || x->ne[1] % 32 ||
++        !gsv_bf16_available() || !__builtin_cpu_supports("avx512vnni")) return nullptr;
++    return ggml_custom_4d(ctx, GGML_TYPE_F32, 16, x->ne[0], x->ne[1]/16, 1, &x, 1,
++                          gsv_channel_tiles::permute<false>, GGML_N_TASKS_MAX, nullptr);
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(x);
++    return nullptr;
++#endif
++}
++
++ggml_tensor * ggml_cpu_conv_direct_1d_from_tiles(ggml_context * ctx, ggml_tensor * x, ggml_tensor * add) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!ctx || !gsv_tile_input(x) || !gsv_bf16_available() || !__builtin_cpu_supports("avx512vnni")) return nullptr;
++    if (add && (add->type != GGML_TYPE_F32 || !ggml_is_matrix(add) || !ggml_is_contiguous(add) ||
++                add->ne[0] != x->ne[1] || add->ne[1] != 16*x->ne[2])) return nullptr;
++    ggml_tensor * args[] = { x, add };
++    return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[1], 16*x->ne[2], 1, 1, args, add ? 2 : 1,
++                          gsv_channel_tiles::permute<true>, GGML_N_TASKS_MAX, nullptr);
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(x); GGML_UNUSED(add);
++    return nullptr;
++#endif
++}
++
++ggml_tensor * ggml_cpu_conv_direct_1d_tiled(
++        ggml_context * ctx, ggml_tensor * w, ggml_tensor * cache,
++        ggml_tensor * x, ggml_tensor * bias, ggml_tensor * res,
++        int dilation, float slope, float in_slope) {
++#ifdef GSV_HAS_BF16_TIME
++    if (!ctx || !gsv_channel_tiles::supported(w) || !gsv_tile_input(x) || x->ne[2]*16 != w->ne[1] ||
++        !gsv_cached_filter(cache,w,true) || !cache->data || !gsv_tile_cache_shape(cache,(int)w->ne[1]) ||
++        (dilation != 1 && dilation != 3 && dilation != 5) || slope < 0.f || in_slope < 0.f) return nullptr;
++    if (res && (!gsv_tile_input(res) || !ggml_are_same_shape(x,res))) return nullptr;
++    if (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
++                 !ggml_is_vector(bias) || bias->ne[0] != w->ne[1])) return nullptr;
++    // Keep an ordinary time dimension on the inner node for workspace
++    // planning and window alignment. Expose the true layout on both views.
++    ggml_tensor * in = ggml_reshape_2d(ctx,x,x->ne[1],w->ne[1]);
++    ggml_tensor * skip = res ? ggml_reshape_2d(ctx,res,x->ne[1],w->ne[1]) : nullptr;
++    ggml_tensor * y = ggml_conv_direct_1d_fused(ctx,w,in,bias,skip,(int)(w->ne[0]/2)*dilation,
++                                              dilation,slope,1.f,in_slope);
++    ggml_set_op_params_i32(y,9,1);
++    y->src[4] = cache;
++    return ggml_reshape_3d(ctx,y,16,x->ne[1],x->ne[2]);
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(w); GGML_UNUSED(cache); GGML_UNUSED(x); GGML_UNUSED(bias);
++    GGML_UNUSED(res); GGML_UNUSED(dilation); GGML_UNUSED(slope); GGML_UNUSED(in_slope);
++    return nullptr;
++#endif
++}
++
+ void ggml_compute_forward_conv_direct_1d(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -11931,6 +12020,13 @@ void ggml_compute_forward_conv_direct_1d(
+           float * o_data = (float *) dst->data;
+ 
+ #ifdef GSV_HAS_BF16_TIME
++    if (ggml_get_op_params_i32(dst,9)) {
++        const auto * cache = dst->src[4];
++        GGML_ASSERT(gsv_cached_filter(cache,w,true) && gsv_tile_cache_shape(cache,(int)IC));
++        gsv_channel_tiles::run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
++                               (const uint32_t *)cache->data,ggml_get_op_params_i32(dst,8));
++        return;
++    }
+     // Narrow guard keeps unusual layouts, activation types (including tanh)
+     // and very short inputs on the original FP32 path.
+     if (ggml_get_op_params_i32(dst, 7) && !params->use_ref &&
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 734046f..39e5f36 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6572,7 +6572,8 @@ struct ggml_tensor * ggml_conv_direct_1d_fused(
+     // op_params layout (8 x int32):
+     //   [0] pad, [1] dil, [2] leaky_slope (f32), [3] has_bias,
+     //   [4] in_scale (f32), [5] in_slope (f32), [6] has_res, [7] allow mixed precision
+-    int32_t params[9] = { pad, dil };
++    //   [8] time origin, [9] channels stored in blocks of 16 on CPU
++    int32_t params[10] = { pad, dil };
+     memcpy(&params[2], &leaky_slope, sizeof(float));
+     params[3] = bias != NULL;
+     memcpy(&params[4], &in_scale, sizeof(float));

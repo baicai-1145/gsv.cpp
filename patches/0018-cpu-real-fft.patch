@@ -1,0 +1,160 @@
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+index 6dee933..9a9ed41 100644
+--- a/ggml/src/ggml-cpu/gsv-channel-tiles.h
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -135,6 +135,7 @@ GSV_TILE static __attribute__((noinline)) void pack(const float * x, int T, int
+                 }
+             }
+             forward(v);
++#pragma GCC unroll 16
+             for (int i = 0; i < 16; ++i) {
+                 __m512 p[3];
+                 project(v[i], p, i == 0);
+diff --git a/ggml/src/ggml-cpu/gsv-fftbf.h b/ggml/src/ggml-cpu/gsv-fftbf.h
+index e71a804..a2c2322 100644
+--- a/ggml/src/ggml-cpu/gsv-fftbf.h
++++ b/ggml/src/ggml-cpu/gsv-fftbf.h
+@@ -18,78 +18,78 @@ static constexpr float si[17] = {
+     .55557023301960f,.38268343236509f,.19509032201613f,0.f};
+ 
+ struct alignas(64) complex_vec { __m512 r, i; };
+-template<int M, bool INV> GSV_FFT static inline __attribute__((always_inline))
+-void butterflies(complex_vec * x) {
+-    #pragma GCC unroll 8
+-    for (int j=0;j<16;j+=M) {
+-        #pragma GCC unroll 8
+-        for (int k=0;k<M/2;++k) {
+-            const int f=k*(32/M);
+-            auto & a=x[j+k];
+-            auto & b=x[j+k+M/2];
+-            if (f==0) {
+-                auto r=b.r,i=b.i;
+-                b.r=_mm512_sub_ps(a.r,r); b.i=_mm512_sub_ps(a.i,i);
+-                a.r=_mm512_add_ps(a.r,r); a.i=_mm512_add_ps(a.i,i);
+-                continue;
+-            }
+-            if (f==8) {
+-                auto r=b.r,i=b.i;
+-                b.r=INV?_mm512_add_ps(a.r,i):_mm512_sub_ps(a.r,i);
+-                b.i=INV?_mm512_sub_ps(a.i,r):_mm512_add_ps(a.i,r);
+-                a.r=INV?_mm512_sub_ps(a.r,i):_mm512_add_ps(a.r,i);
+-                a.i=INV?_mm512_add_ps(a.i,r):_mm512_sub_ps(a.i,r);
+-                continue;
+-            }
+-            const __m512 wr=_mm512_set1_ps(co[f]);
+-            const __m512 wi=_mm512_set1_ps(INV?si[f]:-si[f]);
+-            const __m512 r=_mm512_fmsub_ps(b.r,wr,_mm512_mul_ps(b.i,wi));
+-            const __m512 i=_mm512_fmadd_ps(b.i,wr,_mm512_mul_ps(b.r,wi));
+-            b.r=_mm512_sub_ps(a.r,r); b.i=_mm512_sub_ps(a.i,i);
+-            a.r=_mm512_add_ps(a.r,r); a.i=_mm512_add_ps(a.i,i);
++// Transform real even and odd subsequences separately. A length-N spectrum
++// stores Re X[k] in y[k], Im X[k] in y[N-k] and the two real endpoints
++// in y[0] and y[N/2]. The same code serves time and channel tiles.
++template<int N>
++GSV_FFT static inline __attribute__((always_inline))
++void real_dit(const __m512 * x, __m512 * y) {
++    constexpr int H=N/2, R=32/N;
++    if constexpr(N==2) {
++        y[0]=x[0]+x[R]; y[1]=x[0]-x[R];
++    } else {
++        __m512 a[H],b[H];
++        real_dit<H>(x,a);
++        real_dit<H>(x+R,b);
++        y[0]=a[0]+b[0]; y[H]=a[0]-b[0];
++        y[H/2]=a[H/2]; y[N-H/2]=_mm512_setzero_ps()-b[H/2];
++#pragma GCC unroll 8
++        for(int k=1;k<H/2;++k) {
++            auto c=_mm512_set1_ps(co[k*R]),s=_mm512_set1_ps(si[k*R]);
++            auto r=_mm512_fmadd_ps(c,b[k],s*b[H-k]);
++            auto i=_mm512_fmsub_ps(c,b[H-k],s*b[k]);
++            y[k]=a[k]+r; y[N-k]=a[H-k]+i;
++            y[H-k]=a[k]-r; y[H+k]=i-a[H-k];
+         }
+     }
+ }
+ 
+-
+-template<bool INV> GSV_FFT static inline __attribute__((always_inline))
+-void transform16(complex_vec * x) {
+-    constexpr int perm[]={0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+-    #pragma GCC unroll 16
+-    for(int k=0;k<16;++k) if(perm[k]>k) std::swap(x[k],x[perm[k]]);
+-    butterflies<2,INV>(x);
+-    butterflies<4,INV>(x);
+-    butterflies<8,INV>(x);
+-    butterflies<16,INV>(x);
+-}
+-template<bool INV> GSV_FFT static inline __attribute__((always_inline))
+-void split(complex_vec * x) {
+-    const __m512 half=_mm512_set1_ps(.5f);
+-    const __m512 a=_mm512_add_ps(x[0].r,x[0].i);
+-    const __m512 b=_mm512_sub_ps(x[0].r,x[0].i);
+-    x[0].r=INV?_mm512_mul_ps(a,half):a;
+-    x[0].i=INV?_mm512_mul_ps(b,half):b;
+-    #pragma GCC unroll 8
+-    for(int k=1;k<=8;++k) {
+-        const auto p=x[k], q=x[16-k];
+-        const __m512 cr=_mm512_mul_ps(_mm512_add_ps(p.r,q.r),half);
+-        const __m512 ci=_mm512_mul_ps(_mm512_sub_ps(p.i,q.i),half);
+-        const __m512 dr=_mm512_mul_ps(_mm512_sub_ps(p.r,q.r),half);
+-        const __m512 di=_mm512_mul_ps(_mm512_add_ps(p.i,q.i),half);
+-        const __m512 w=_mm512_set1_ps(-si[k]),z=_mm512_set1_ps(INV?co[k]:-co[k]);
+-        const __m512 r=_mm512_fmsub_ps(dr,w,_mm512_mul_ps(di,z));
+-        const __m512 i=_mm512_fmadd_ps(di,w,_mm512_mul_ps(dr,z));
+-        x[k]={_mm512_add_ps(cr,r),_mm512_add_ps(ci,i)};
+-        x[16-k]={_mm512_sub_ps(cr,r),_mm512_sub_ps(i,ci)};
++// Undo the butterflies in reverse order. The unnormalized inverse has
++// gain 32. The packed filters already include a factor of 1/16.
++template<int N>
++GSV_FFT static inline __attribute__((always_inline))
++void real_dif(const __m512 * y,__m512 * x) {
++    constexpr int H=N/2, R=32/N;
++    if constexpr(N==2) {
++        x[0]=y[0]+y[1]; x[R]=y[0]-y[1];
++    } else {
++        __m512 a[H],b[H];
++        a[0]=y[0]+y[H]; b[0]=y[0]-y[H];
++        a[H/2]=y[H/2]+y[H/2]; b[H/2]=_mm512_set1_ps(-2.f)*y[N-H/2];
++#pragma GCC unroll 8
++        for(int k=1;k<H/2;++k) {
++            auto c=_mm512_set1_ps(co[k*R]),s=_mm512_set1_ps(si[k*R]);
++            a[k]=y[k]+y[H-k]; a[H-k]=y[N-k]-y[H+k];
++            auto p=y[k]-y[H-k],q=y[N-k]+y[H+k];
++            b[k]=_mm512_fmsub_ps(c,p,s*q);
++            b[H-k]=_mm512_fmadd_ps(c,q,s*p);
++        }
++        real_dif<H>(a,x);
++        real_dif<H>(b,x+R);
+     }
+ }
+-GSV_FFT static inline void forward(complex_vec * x) {
+-    transform16<false>(x);
+-    split<false>(x);
++
++GSV_FFT static inline __attribute__((always_inline))
++void forward(complex_vec * v) {
++    __m512 x[32], y[32];
++#pragma GCC unroll 16
++    for(int k=0;k<16;++k){ x[k*2]=v[k].r; x[k*2+1]=v[k].i; }
++    real_dit<32>(x,y);
++    v[0]={y[0],y[16]};
++#pragma GCC unroll 16
++    for(int k=1;k<16;++k) v[k]={y[k],y[32-k]};
+ }
+-GSV_FFT static inline void inverse(complex_vec * x) {
+-    split<true>(x);
+-    transform16<true>(x);
++
++GSV_FFT static inline __attribute__((always_inline))
++void inverse(complex_vec * v) {
++    __m512 x[32],y[32];
++    const auto s=_mm512_set1_ps(.5f); // preserve the original inverse gain of 16
++    y[0]=v[0].r*s; y[16]=v[0].i*s;
++#pragma GCC unroll 16
++    for(int k=1;k<16;++k){ y[k]=v[k].r*s; y[32-k]=v[k].i*s; }
++    real_dif<32>(y,x);
++#pragma GCC unroll 16
++    for(int k=0;k<16;++k) v[k]={x[k*2],x[k*2+1]};
+ }
+ 
+ struct index_block { int pos[16]; };

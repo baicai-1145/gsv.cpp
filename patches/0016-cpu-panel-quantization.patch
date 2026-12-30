@@ -1,0 +1,156 @@
+diff --git a/ggml/src/ggml-cpu/gsv-channel-tiles.h b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+index 73bed63..6dee933 100644
+--- a/ggml/src/ggml-cpu/gsv-channel-tiles.h
++++ b/ggml/src/ggml-cpu/gsv-channel-tiles.h
+@@ -8,9 +8,9 @@ namespace gsv_channel_tiles {
+ using namespace gsv_fft;
+ #define GSV_TILE __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,avx512vnni")))
+ 
+-// At 48 channels use three vectors so one pass covers the entire width.
+-// Other supported widths share the original pair of 16-channel vectors.
+-constexpr int outputs(int c) { return c == 48 ? 48 : 32; }
++// Three output vectors cover a 48-channel layer in one pass. They also
++// allow the 384-channel layer to reuse each input across more outputs.
++constexpr int outputs(int c) { return c == 48 || c == 384 ? 48 : 32; }
+ constexpr int rows(int c) { return outputs(c) / OB; }
+ constexpr bool width(int64_t c) { return c >= 32 && c <= 384 && (c % 32 == 0 || c == 48); }
+ 
+@@ -118,6 +118,7 @@ GSV_TILE static __attribute__((noinline)) void pack(const float * x, int T, int
+             const float * src = x + c * T;
+             complex_vec v[16];
+             if (base >= 0 && base + 31 * dil < T) {
++#pragma GCC unroll 16
+                 for (int i = 0; i < 16; ++i) {
+                     auto a = _mm512_loadu_ps(src + (base + 2 * i * dil) * 16);
+                     auto b = _mm512_loadu_ps(src + (base + (2 * i + 1) * dil) * 16);
+@@ -148,26 +149,45 @@ GSV_TILE static __attribute__((noinline)) void pack(const float * x, int T, int
+ // DC and Nyquist stay in BF16. Each other row shrinks in place to
+ // C signed bytes (biased by 128 for dpbusd) and one FP32 scale.
+ GSV_TILE static __attribute__((noinline)) void quant(uint32_t * xp, int C, int n, int first = 3, int count = NF) {
+-    for (int f = first; f < count; ++f)
+-        for (int j = 0; j < n; ++j) {
+-            auto * src = xp + (f * n + j) * C / 2;
+-            auto * dst = xp + first * n * (C / 2) + ((f - first) * n + j) * (C / 4 + 1);
+-            auto u = _mm256_setzero_si256();
+-            for (int i = 0; i < C; i += 16) {
+-                auto a = _mm256_loadu_si256((const __m256i *)(src + i / 2));
+-                u = _mm256_max_epu16(u, _mm256_and_si256(a, _mm256_set1_epi16(0x7fff)));
++    // The FFT has 45 AC rows per window and F(4,3) has six. Process
++    // three independent scales together to hide the reduction latency.
++    constexpr int batch = 3;
++    const int rows = n * (count - first);
++    GGML_ASSERT(rows % batch == 0);
++    auto * src = xp + first * n * (C / 2);
++    auto * dst = src;
++    for (int r = 0; r < rows; r += batch, src += batch * (C / 2), dst += batch * (C / 4 + 1)) {
++        __m256i mx[batch] = {};
++        for (int i = 0; i < C; i += 16) {
++            for (int j = 0; j < batch; ++j) {
++                auto a = _mm256_loadu_si256((const __m256i *)(src + (j * C + i) / 2));
++                mx[j] = _mm256_max_epu16(mx[j], _mm256_and_si256(a, _mm256_set1_epi16(0x7fff)));
+             }
+-            __m512i p = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u), 16);
+-            auto max = _mm512_castsi512_ps(_mm512_set1_epi32(_mm512_reduce_max_epi32(p)));
+-            auto scale = safe_inv(max);
++        }
++        float top[batch], scale[batch];
++        for (int j = 0; j < batch; ++j) {
++            // Positive BF16 encodings are ordered as unsigned shorts.
++            auto v = _mm_max_epu16(_mm256_castsi256_si128(mx[j]), _mm256_extracti128_si256(mx[j], 1));
++            auto z = _mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16(-1)));
++            uint32_t bits = uint32_t(~_mm_cvtsi128_si32(z)) << 16;
++            memcpy(&top[j], &bits, sizeof(bits));
++            scale[j] = 127.f / std::max(top[j], 1.e-30f);
++        }
++        // Compress in ascending order. Writes may reuse earlier BF16 rows.
++#pragma GCC unroll 3
++        for (int j = 0; j < batch; ++j) {
++            auto s = _mm512_set1_ps(scale[j]);
++            auto * out = dst + j * (C / 4 + 1);
+             for (int i = 0; i < C; i += 16) {
+-                auto a = _mm256_loadu_si256((const __m256i *)(src + i / 2));
++                auto a = _mm256_loadu_si256((const __m256i *)(src + (j * C + i) / 2));
+                 auto b = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(a), 16));
+-                auto q = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(b, scale)));
+-                _mm_storeu_si128((__m128i *)(dst + i / 4), _mm_xor_si128(q, _mm_set1_epi8(-128)));
++                auto q = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(b, s)));
++                _mm_storeu_si128((__m128i *)(out + i / 4), _mm_xor_si128(q, _mm_set1_epi8(-128)));
+             }
+-            dst[C / 4] = _mm512_cvtsi512_si32(_mm512_castps_si512(max * _mm512_set1_ps(1.f / 127)));
++            float d = top[j] * (1.f / 127);
++            memcpy(out + C / 4, &d, sizeof(d));
+         }
++    }
+ }
+ 
+ // A dot product consumes 4 input channels at a time. Broadcast a
+@@ -256,7 +276,8 @@ template <int V, int H>
+ GSV_TILE static void run(const ggml_compute_params * params, const float * x, const float * b, const float * res,
+                          float * out, int T, int C, int K, int dil, float slope, float in_slope,
+                          const uint32_t * cache, int origin, const float * sum) {
+-    const int strip = C >= 320 ? 8 : C >= 128 ? 2 : 4;
++    // Keep the activations and one group of transformed filters in cache.
++    const int strip = C >= 256 || C == 96 ? 1 : C >= 128 ? 2 : 3;
+     int S = packed_stride(C, true);
+     int M = 33 - K, shift = origin % (M * dil);
+     int blocks = (((T + shift + M * dil - 1) / (M * dil)) * dil + H - 1) / H;
+diff --git a/ggml/src/ggml-cpu/gsv-narrow.h b/ggml/src/ggml-cpu/gsv-narrow.h
+index 4f8f04c..ffb15ef 100644
+--- a/ggml/src/ggml-cpu/gsv-narrow.h
++++ b/ggml/src/ggml-cpu/gsv-narrow.h
+@@ -63,8 +63,16 @@ GSV_NARROW static __attribute__((noinline)) void pack(const float * x, uint32_t
+             auto minp = _mm512_set1_ps(edge ? 0.f : INFINITY);
+             auto maxp = _mm512_set1_ps(edge ? 0.f : -INFINITY);
+             auto sum = _mm512_setzero_ps();
+-            for (int j = 0; j < n; j += 16) {
+-                __mmask16 m = n - j >= 16 ? 0xffffu : (1u << (n - j)) - 1;
++            int j = 0;
++            for (; j + 16 <= n; j += 16) {
++                auto v = gsv_input(_mm512_loadu_ps(p + j), 1.f, pre);
++                _mm512_store_ps(tmp[r] + j, v);
++                minp = _mm512_min_ps(v, minp);
++                maxp = _mm512_max_ps(v, maxp);
++                sum += v;
++            }
++            if (j < n) {
++                __mmask16 m = (1u << (n - j)) - 1;
+                 auto v = gsv_input(_mm512_maskz_loadu_ps(m, p + j), 1.f, pre);
+                 _mm512_store_ps(tmp[r] + j, v);
+                 minp = _mm512_mask_min_ps(minp, m, v, minp);
+@@ -89,15 +97,20 @@ GSV_NARROW static __attribute__((noinline)) void pack(const float * x, uint32_t
+         __m512i acc[4] = {};
+         for (int j = 0; j < n; j += 16) {
+             __mmask16 m = n - j >= 16 ? 0xffffu : (1u << (n - j)) - 1;
+-            auto bits = _mm512_setzero_si512();
++            __m512i v[4];
+ #pragma GCC unroll 4
+             for (int r = 0; r < 4; ++r) {
+                 auto q = _mm512_maskz_cvtps_epi32(m, (_mm512_load_ps(tmp[r] + j) + add[r]) * mul[r]);
+                 q = _mm512_min_epu32(q, _mm512_set1_epi32(255));
+                 acc[r] = _mm512_add_epi32(acc[r], q);
+-                bits = _mm512_or_si512(bits, _mm512_slli_epi32(q, 8 * r));
++                v[r] = q;
+             }
+-            _mm512_mask_storeu_epi32(op + dst + j, m, bits);
++            // Each 128-bit lane contains four A, C, B, D samples in turn.
++            auto a = _mm512_packus_epi32(v[0], v[2]);
++            auto b = _mm512_packus_epi32(v[1], v[3]);
++            auto bytes = _mm512_packus_epi16(a, b);
++            auto order = _mm512_broadcast_i32x4(_mm_setr_epi8(0,8,4,12, 1,9,5,13, 2,10,6,14, 3,11,7,15));
++            _mm512_mask_storeu_epi32(op + dst + j, m, _mm512_shuffle_epi8(bytes, order));
+         }
+         for (int r = 0; r < 4; ++r)
+             qmean[c + r] = float(_mm512_reduce_add_epi32(acc[r])) / n;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index b7497ac..008ca92 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12091,7 +12091,7 @@ void ggml_compute_forward_conv_direct_1d(
+                                        (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8));
+             return;
+         }
+-        auto run = IC == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
++        auto run = gsv_channel_tiles::outputs((int)IC) == 48 ? gsv_channel_tiles::run<3,5> : gsv_channel_tiles::run<2,6>;
+         run(params,x_data,b_data,r_data,o_data,(int)T,(int)IC,(int)K,dil,slope,in_slope,
+             (const uint32_t *)w->data,ggml_get_op_params_i32(dst,8),
+             dst->src[4] ? (const float *)dst->src[4]->data : nullptr);
